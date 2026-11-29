@@ -374,15 +374,12 @@ impl Cipher for CipherChaChaPoly {
             .len()
             .checked_add(NOISE_TAG_SIZE)
             .expect("Noise plaintext length plus tag cannot overflow");
-        out[..plaintext.len()].copy_from_slice(plaintext);
+        let (ciphertext_out, tag_out) = out[..total_len].split_at_mut(plaintext.len());
+        ciphertext_out.copy_from_slice(plaintext);
         let tag = ChaCha20Poly1305::new((&self.key).into())
-            .encrypt_in_place_detached(
-                Nonce::from_slice(&nonce_bytes),
-                authtext,
-                &mut out[..plaintext.len()],
-            )
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), authtext, ciphertext_out)
             .expect("ChaCha20-Poly1305 encryption cannot fail within Noise frame limits");
-        out[plaintext.len()..total_len].copy_from_slice(tag.as_slice());
+        tag_out.copy_from_slice(tag.as_slice());
 
         total_len
     }
@@ -422,7 +419,7 @@ impl Cipher for CipherChaChaPoly {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, ZeroizeOnDrop)]
 struct HashSha512 {
     hasher: Sha512,
 }
@@ -477,15 +474,14 @@ pub fn generate_pair_key_material() -> Result<PairKeyMaterial, CryptoError> {
     let params: NoiseParams = MANDATORY_PAIRING_SUITE
         .parse()
         .map_err(|_| CryptoError::Configuration)?;
-    let mut keypair = noise_builder(params)
+    let keypair = noise_builder(params)
         .generate_keypair()
         .map_err(|_| CryptoError::Configuration)?;
-    let private_key: [u8; X25519_KEY_SIZE] = keypair
-        .private
+    let private_vec = Zeroizing::new(keypair.private);
+    let private_key: [u8; X25519_KEY_SIZE] = private_vec
         .as_slice()
         .try_into()
         .map_err(|_| CryptoError::InvalidKeyLength)?;
-    keypair.private.zeroize();
     let public_key: [u8; X25519_KEY_SIZE] = keypair
         .public
         .as_slice()
@@ -875,16 +871,163 @@ mod tests {
     }
 
     #[test]
-    fn resolver_hash_resets_between_digests() {
+    fn resolver_dh_matches_rfc7748_kat_with_snow_sized_buffers() {
+        // RFC 7748 section 6.1 X25519 test vector.
+        let alice_private =
+            hex::decode("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+                .expect("valid hex");
+        let alice_expected_public =
+            hex::decode("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a")
+                .expect("valid hex");
+        let bob_public =
+            hex::decode("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f")
+                .expect("valid hex");
+        let expected_shared =
+            hex::decode("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+                .expect("valid hex");
+
+        let mut dh = Dh25519::default();
+        snow::types::Dh::set(&mut dh, &alice_private);
+        assert_eq!(
+            snow::types::Dh::pubkey(&dh),
+            alice_expected_public.as_slice()
+        );
+
+        // snow allocates MAXDHLEN = 56 byte scratch buffers for peer keys and output.
+        const SNOW_MAX_DH_LEN: usize = 56;
+        const SENTINEL: u8 = 0xa5;
+        let mut padded_peer = [0xee_u8; SNOW_MAX_DH_LEN];
+        padded_peer[..X25519_KEY_SIZE].copy_from_slice(&bob_public);
+        let mut out = [SENTINEL; SNOW_MAX_DH_LEN];
+
+        snow::types::Dh::dh(&dh, &padded_peer, &mut out).expect("RFC 7748 DH succeeds");
+        assert_eq!(&out[..X25519_KEY_SIZE], expected_shared.as_slice());
+        assert!(
+            out[X25519_KEY_SIZE..].iter().all(|&byte| byte == SENTINEL),
+            "trailing bytes beyond X25519_KEY_SIZE must stay untouched"
+        );
+
+        // RFC 7748 section 5: the most significant bit of u-coordinate byte 31 is masked.
+        padded_peer[X25519_KEY_SIZE - 1] |= 0x80;
+        let mut masked_out = [0_u8; X25519_KEY_SIZE];
+        snow::types::Dh::dh(&dh, &padded_peer, &mut masked_out)
+            .expect("masked high-bit DH succeeds");
+        assert_eq!(masked_out.as_slice(), expected_shared.as_slice());
+    }
+
+    #[test]
+    fn resolver_dh_generate_preserves_existing_key_on_rng_failure() {
+        struct FailingRng;
+        impl snow::types::Random for FailingRng {
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), snow::Error> {
+                if let Some(first) = dest.first_mut() {
+                    *first = 0xff;
+                }
+                Err(snow::Error::Rng)
+            }
+        }
+
+        let initial_private = [0x11_u8; X25519_KEY_SIZE];
+        let mut dh = Dh25519::default();
+        snow::types::Dh::set(&mut dh, &initial_private);
+        let initial_public = snow::types::Dh::pubkey(&dh).to_vec();
+
+        assert!(snow::types::Dh::generate(&mut dh, &mut FailingRng).is_err());
+        assert_eq!(snow::types::Dh::privkey(&dh), initial_private.as_slice());
+        assert_eq!(snow::types::Dh::pubkey(&dh), initial_public.as_slice());
+    }
+
+    #[test]
+    fn resolver_cipher_matches_noise_asymmetric_nonce_and_rekey() {
+        use chacha20poly1305::{
+            ChaCha20Poly1305, KeyInit, Nonce,
+            aead::{Aead, Payload},
+        };
+
+        let key = [0x42_u8; CHACHA20_KEY_SIZE];
+        let mut cipher = CipherChaChaPoly::default();
+        cipher.set(&key);
+
+        let nonce_counter: u64 = 0x0102_0304_0506_0708;
+        let aad = b"noise-aad";
+        let plaintext = b"noise-asymmetric-nonce";
+        let mut actual = vec![0_u8; plaintext.len() + NOISE_TAG_SIZE];
+        let written = cipher.encrypt(nonce_counter, aad, plaintext, &mut actual);
+        assert_eq!(written, actual.len());
+
+        let mut expected_nonce = [0_u8; super::CHACHA20_NONCE_SIZE];
+        expected_nonce[super::NOISE_NONCE_ZERO_PREFIX_LEN..]
+            .copy_from_slice(&nonce_counter.to_le_bytes());
+        let expected = ChaCha20Poly1305::new((&key).into())
+            .encrypt(
+                Nonce::from_slice(&expected_nonce),
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .expect("reference RFC 8439 encrypt");
+        assert_eq!(actual, expected);
+
+        // Noise rev 34 section 4.2 rekey: ENCRYPT(k, 2^64-1, "", zeros(32))[..32].
+        cipher.rekey();
+        let mut max_nonce = [0_u8; super::CHACHA20_NONCE_SIZE];
+        max_nonce[super::NOISE_NONCE_ZERO_PREFIX_LEN..].copy_from_slice(&u64::MAX.to_le_bytes());
+        let rekey_ct = ChaCha20Poly1305::new((&key).into())
+            .encrypt(
+                Nonce::from_slice(&max_nonce),
+                Payload {
+                    msg: &[0_u8; CHACHA20_KEY_SIZE],
+                    aad: &[],
+                },
+            )
+            .expect("reference rekey encrypt");
+        let rekeyed_key: [u8; CHACHA20_KEY_SIZE] = rekey_ct[..CHACHA20_KEY_SIZE]
+            .try_into()
+            .expect("32-byte rekeyed key");
+
+        let mut post_rekey_actual = vec![0_u8; plaintext.len() + NOISE_TAG_SIZE];
+        cipher.encrypt(1, aad, plaintext, &mut post_rekey_actual);
+        let mut post_rekey_nonce = [0_u8; super::CHACHA20_NONCE_SIZE];
+        post_rekey_nonce[super::NOISE_NONCE_ZERO_PREFIX_LEN..]
+            .copy_from_slice(&1_u64.to_le_bytes());
+        let post_rekey_expected = ChaCha20Poly1305::new((&rekeyed_key).into())
+            .encrypt(
+                Nonce::from_slice(&post_rekey_nonce),
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .expect("reference post-rekey encrypt");
+        assert_eq!(post_rekey_actual, post_rekey_expected);
+    }
+
+    #[test]
+    fn resolver_hash_matches_fips180_4_kat_and_resets_cleanly() {
+        // FIPS 180-4 SHA-512("abc").
+        let expected = hex::decode(
+            "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a\
+             2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+        )
+        .expect("valid hex");
+
         let mut hasher = RappCryptoResolver
             .resolve_hash(&HashChoice::SHA512)
             .expect("SHA512 resolves");
         let mut first = [0_u8; SHA512_HASH_LEN];
         let mut second = [0_u8; SHA512_HASH_LEN];
-        hasher.input(b"first-message");
+
+        // Verify explicit reset() discards prior absorbed bytes.
+        hasher.input(b"discarded-prefix");
+        hasher.reset();
+        hasher.input(b"abc");
         hasher.result(&mut first);
-        hasher.input(b"first-message");
+        assert_eq!(first.as_slice(), expected.as_slice());
+
+        // Verify result() resets state via finalize_reset().
+        hasher.input(b"abc");
         hasher.result(&mut second);
-        assert_eq!(first, second);
+        assert_eq!(second.as_slice(), expected.as_slice());
     }
 }

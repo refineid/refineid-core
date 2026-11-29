@@ -77,6 +77,8 @@ pub use cpace::{
     encode_pairing_context_v2, hkdf_expand_sha512_32, hkdf_extract_sha512, sample_scalar_canonical,
     sample_scalar_wide, standard_pairing_context_v2, verify_tag_constant_time,
 };
+#[cfg(feature = "test-vectors")]
+pub use crypto::snow_builder_for_testing;
 pub use crypto::{
     CryptoError, HandshakeChannel, HandshakeCompletion, HandshakeRole, OpenError, PairKeyMaterial,
     PairingHandshakeParameters, SecureChannel, SessionHandshakeParameters, compute_grants_hash,

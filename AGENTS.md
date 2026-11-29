@@ -378,9 +378,12 @@ reading behind it; the readings live in `doc/`, not here.
   This discretion does not waive mandatory gates or required hardware evidence.
 - The front agent may self-review a trivial change whose complete effect is
   readily apparent from the diff and which changes no executable behavior,
-  security policy, protocol meaning, dependency, build or release behavior,
+  security policy, protocol meaning, non-trivial dependency (identity,
+  source, feature, override, or code-changing update), build or release
+  behavior,
   or instruction governing agent authority. Examples are spelling, formatting,
-  an unambiguous documentation-link repair, and wording that preserves meaning.
+  an unambiguous documentation-link repair, wording that preserves meaning,
+  and routine version-only lockfile refreshes per the working method.
 - Other changes require independent review proportionate to their consequences.
   Credential custody, trust, cryptography, protocol state and card retry behavior
   always require independent review. The Independent review section below

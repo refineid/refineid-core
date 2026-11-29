@@ -16,7 +16,7 @@
 //! electronic signature.
 //!
 //! Two rings, the advice along the top and bottom of the band between
-//! them in the two other languages, and the advice in the reader's own
+//! them in two other languages, and the advice in the reader's own
 //! language on four lines in the middle. The mark is presentation only:
 //! the signature in the file is the evidence.
 
@@ -27,7 +27,7 @@ use crate::rng;
 
 use super::appearance::FONT_RESOURCE_NAME;
 
-/// The language the middle lines are in; the band carries the other two.
+/// The language the middle lines are in; the band carries two others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StampLanguage {
     /// Finnish in the middle; Swedish along the top, English along the bottom.
@@ -36,6 +36,8 @@ pub enum StampLanguage {
     Swedish,
     /// English in the middle; Finnish along the top, Swedish along the bottom.
     English,
+    /// Estonian in the middle; English along the top, Finnish along the bottom.
+    Estonian,
 }
 
 /// The bits of a Windows language identifier that name the language,
@@ -45,13 +47,17 @@ const PRIMARY_LANGUAGE_MASK: u16 = 0x03ff;
 const LANGUAGE_FINNISH: u16 = 0x0b;
 /// `LANG_SWEDISH` of winnt.h.
 const LANGUAGE_SWEDISH: u16 = 0x1d;
+/// `LANG_ESTONIAN` of winnt.h.
+const LANGUAGE_ESTONIAN: u16 = 0x25;
 
-/// The language code of a POSIX locale name, `language[_territory][.codeset][@modifier]`
-/// (POSIX.1-2017 XBD 8.2), ends at the first of these.
-const LOCALE_LANGUAGE_ENDS: [char; 3] = ['_', '.', '@'];
+/// The language code of a POSIX (`language[_territory][.codeset][@modifier]`,
+/// POSIX.1-2017 XBD 8.2) or BCP 47 (`language-region`) locale name ends at the
+/// first of these.
+const LOCALE_LANGUAGE_ENDS: [char; 4] = ['_', '-', '.', '@'];
 /// The ISO 639-1 codes of the languages the stamp carries besides English.
 const LANGUAGE_CODE_FINNISH: &str = "fi";
 const LANGUAGE_CODE_SWEDISH: &str = "sv";
+const LANGUAGE_CODE_ESTONIAN: &str = "et";
 /// The locale variables that name the language of messages, in the order
 /// POSIX.1-2017 XBD 8.2 gives them precedence.
 #[cfg(unix)]
@@ -66,6 +72,7 @@ impl StampLanguage {
         match language_id & PRIMARY_LANGUAGE_MASK {
             LANGUAGE_FINNISH => Self::Finnish,
             LANGUAGE_SWEDISH => Self::Swedish,
+            LANGUAGE_ESTONIAN => Self::Estonian,
             _ => Self::English,
         }
     }
@@ -80,6 +87,8 @@ impl StampLanguage {
             Self::Finnish
         } else if code.eq_ignore_ascii_case(LANGUAGE_CODE_SWEDISH) {
             Self::Swedish
+        } else if code.eq_ignore_ascii_case(LANGUAGE_CODE_ESTONIAN) {
+            Self::Estonian
         } else {
             Self::English
         }
@@ -387,6 +396,7 @@ const FINNISH_WORDS: [&str; 4] = [
 ];
 const SWEDISH_WORDS: [&str; 4] = ["KONTROLLERA", "DOKUMENTETS", "ELEKTRONISKA", "SIGNATUR"];
 const ENGLISH_WORDS: [&str; 4] = ["CHECK", "DOCUMENT", "ELECTRONIC", "SIGNATURE"];
+const ESTONIAN_WORDS: [&str; 4] = ["KONTROLLI", "DOKUMENDI", "ELEKTROONILIST", "ALLKIRJA"];
 const FINNISH_BAND: &str = "TARKASTA ASIAKIRJAN S\u{00C4}HK\u{00D6}INEN ALLEKIRJOITUS";
 const SWEDISH_BAND: &str = "KONTROLLERA DOKUMENTETS ELEKTRONISKA SIGNATUR";
 const ENGLISH_BAND: &str = "CHECK DOCUMENT ELECTRONIC SIGNATURE";
@@ -397,6 +407,7 @@ const _: () = {
         assert!(representable(FINNISH_WORDS[index]));
         assert!(representable(SWEDISH_WORDS[index]));
         assert!(representable(ENGLISH_WORDS[index]));
+        assert!(representable(ESTONIAN_WORDS[index]));
         index += 1;
     }
     assert!(representable(FINNISH_BAND));
@@ -410,7 +421,7 @@ const _: () = {
 const BAND_TEXT_MID_Y: f64 = f64::midpoint(ROUND_BOTTOM, ROUND_TOP);
 
 /// What the mark says: the middle in the reader's language, the band in
-/// the other two, the first of them along the top.
+/// two other languages, the first of them along the top.
 struct Texts {
     middle: [&'static str; 4],
     top: &'static str,
@@ -433,6 +444,11 @@ const fn texts(language: StampLanguage) -> Texts {
             middle: ENGLISH_WORDS,
             top: FINNISH_BAND,
             bottom: SWEDISH_BAND,
+        },
+        StampLanguage::Estonian => Texts {
+            middle: ESTONIAN_WORDS,
+            top: ENGLISH_BAND,
+            bottom: FINNISH_BAND,
         },
     }
 }
@@ -725,11 +741,12 @@ fn literal(character: char) -> String {
 #[cfg(test)]
 mod tests {
     /// Windows language identifiers of winnt.h: Finnish (Finland), Swedish
-    /// (Sweden), Swedish (Finland), English (United States), and one the
-    /// stamp does not carry, German (Germany).
+    /// (Sweden), Swedish (Finland), Estonian (Estonia), English (United
+    /// States), and one the stamp does not carry, German (Germany).
     const FINNISH_FINLAND: u16 = 0x040b;
     const SWEDISH_SWEDEN: u16 = 0x041d;
     const SWEDISH_FINLAND: u16 = 0x081d;
+    const ESTONIAN_ESTONIA: u16 = 0x0425;
     const ENGLISH_UNITED_STATES: u16 = 0x0409;
     const GERMAN_GERMANY: u16 = 0x0407;
 
@@ -748,6 +765,10 @@ mod tests {
             StampLanguage::Swedish
         );
         assert_eq!(
+            StampLanguage::for_windows_language(ESTONIAN_ESTONIA),
+            StampLanguage::Estonian
+        );
+        assert_eq!(
             StampLanguage::for_windows_language(ENGLISH_UNITED_STATES),
             StampLanguage::English
         );
@@ -758,10 +779,10 @@ mod tests {
     }
     use super::{
         A_DIAERESIS_LITERAL, ARC_BAND_CENTRE_RADIUS, BORDER_INNER_RADIUS, Bounds, CENTRE_FONT_SIZE,
-        CENTRE_WIDTH_SHARE, ENGLISH_BAND, ENGLISH_WORDS, FINNISH_BAND, FINNISH_WORDS,
-        LEAST_TILT_DEGREES, MOST_TILT_DEGREES, O_DIAERESIS_LITERAL, RADIUS, SIDE, SWEDISH_BAND,
-        SWEDISH_WORDS, StampLanguage, centre_layout, literal, operators, operators_tilted,
-        representable, tilt_degrees,
+        CENTRE_WIDTH_SHARE, ENGLISH_BAND, ENGLISH_WORDS, ESTONIAN_WORDS, FINNISH_BAND,
+        FINNISH_WORDS, LEAST_TILT_DEGREES, MOST_TILT_DEGREES, O_DIAERESIS_LITERAL, RADIUS, SIDE,
+        SWEDISH_BAND, SWEDISH_WORDS, StampLanguage, centre_layout, literal, operators,
+        operators_tilted, representable, tilt_degrees,
     };
 
     #[test]
@@ -771,6 +792,9 @@ mod tests {
             ("fi", StampLanguage::Finnish),
             ("sv_SE.UTF-8", StampLanguage::Swedish),
             ("sv_FI@euro", StampLanguage::Swedish),
+            ("et_EE.UTF-8", StampLanguage::Estonian),
+            ("et-EE", StampLanguage::Estonian),
+            ("et", StampLanguage::Estonian),
             ("en_US.UTF-8", StampLanguage::English),
             ("fil_PH.UTF-8", StampLanguage::English),
             ("de_DE.UTF-8", StampLanguage::English),
@@ -802,6 +826,7 @@ mod tests {
                 StampLanguage::Finnish,
             ),
             (&[("LANG", "sv_FI.UTF-8")][..], StampLanguage::Swedish),
+            (&[("LANG", "et_EE.UTF-8")][..], StampLanguage::Estonian),
             (&[("LANG", "")][..], StampLanguage::English),
             (&[][..], StampLanguage::English),
         ] {
@@ -817,6 +842,8 @@ mod tests {
         include_str!("../../test-vectors/verification-stamp-swedish.txt");
     const REFERENCE_ENGLISH: &str =
         include_str!("../../test-vectors/verification-stamp-english.txt");
+    const REFERENCE_ESTONIAN: &str =
+        include_str!("../../test-vectors/verification-stamp-estonian.txt");
     /// A fixture's header lines are PDF comments.
     const FIXTURE_COMMENT: char = '%';
     /// The tilt's rotation is the third operator line.
@@ -828,6 +855,7 @@ mod tests {
             (StampLanguage::Finnish, REFERENCE_FINNISH),
             (StampLanguage::Swedish, REFERENCE_SWEDISH),
             (StampLanguage::English, REFERENCE_ENGLISH),
+            (StampLanguage::Estonian, REFERENCE_ESTONIAN),
         ] {
             let expected: Vec<&str> = reference
                 .lines()
@@ -930,6 +958,12 @@ mod tests {
                 SWEDISH_BAND,
                 ENGLISH_WORDS,
             ),
+            (
+                StampLanguage::Estonian,
+                ENGLISH_BAND,
+                FINNISH_BAND,
+                ESTONIAN_WORDS,
+            ),
         ] {
             let blocks = text_blocks(&text(language));
             assert_eq!(blocks.len(), 3, "two arcs and the middle");
@@ -964,7 +998,7 @@ mod tests {
     #[test]
     fn the_middle_lines_fit_the_inner_ring_and_are_centred() {
         let room = BORDER_INNER_RADIUS * 2.0 * CENTRE_WIDTH_SHARE;
-        for words in [FINNISH_WORDS, SWEDISH_WORDS, ENGLISH_WORDS] {
+        for words in [FINNISH_WORDS, SWEDISH_WORDS, ENGLISH_WORDS, ESTONIAN_WORDS] {
             let placed = centre_layout(&words);
             assert_eq!(
                 placed[0].size, CENTRE_FONT_SIZE,

@@ -256,13 +256,13 @@ fn snow_transcript(vector: &NoiseVector) -> (Vec<String>, Vec<u8>) {
     let responder_public =
         x25519_public_key(&array(&vector.test_only_responder_static_private_hex));
     let psk: Option<[u8; 32]> = vector.test_only_pairing_secret_hex.as_deref().map(array);
-    let mut initiator = snow::Builder::new(params.clone())
+    let mut initiator = refineid_rapp::snow_builder_for_testing(params.clone())
         .local_private_key(&initiator_static)
         .expect("key")
         .fixed_ephemeral_key_for_testing_only(&initiator_ephemeral)
         .prologue(&prologue)
         .expect("prologue");
-    let mut responder = snow::Builder::new(params)
+    let mut responder = refineid_rapp::snow_builder_for_testing(params)
         .local_private_key(&responder_static)
         .expect("key")
         .fixed_ephemeral_key_for_testing_only(&responder_ephemeral)

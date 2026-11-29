@@ -72,14 +72,13 @@ ecdsa = { version = "0.17", default-features = false, features = ["algorithm"] }
 elliptic-curve = { version = "0.14", default-features = false, features = ["arithmetic", "sec1"] }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 # The SCS transaction channel cipher (crates/scs): direct-encryption
-# A256GCM JOSE envelopes under the agreed key. Already in the lock
-# file through `snow`; this promotes it to a direct dependency.
+# A256GCM JOSE envelopes under the agreed key.
 # Without the default `getrandom` feature: the crate draws its own
 # IVs and never needs the cipher's RNG.
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 crypto-bigint = { version = "0.7", features = ["alloc", "zeroize"] }
 miniz_oxide = "0.9"
-curve25519-dalek = { version = "4.1", default-features = false, features = ["alloc", "zeroize"] }
+curve25519-dalek = { version = "5.1", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = "0.4"
 hmac = "0.13"
 proc-macro2 = { version = "1", features = ["span-locations"] }
@@ -118,11 +117,12 @@ serde_json = "1"
 serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
 # The Noise Protocol Framework handshakes and transport cipher for the
 # mandatory RAPP suite (crates/rapp); the protocol's security lives
-# here, transports are underlays. Default features drag the ring C
-# backend in through snow's std feature; the pure-Rust default resolver
-# is the only one in use, and the fixed-transcript corpus vectors prove
-# the trimmed build byte-identical.
-snow = { version = "0.10", default-features = false, features = ["default-resolver-crypto"] }
+# here, transports are underlays. Default features stay off so snow
+# provides only the Noise state machine while crates/rapp injects the
+# workspace's Curve25519, ChaCha20-Poly1305, SHA-512, and OS-RNG
+# primitives through a custom CryptoResolver; the fixed-transcript
+# corpus vectors prove the trimmed build byte-identical.
+snow = { version = "0.10", default-features = false }
 # Swift/Kotlin bindings for the RAPP engine, behind the optional
 # `bindings` feature only; platform apps consume the staticlib.
 uniffi = "0.32"

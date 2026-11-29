@@ -16,9 +16,27 @@
 
 use std::collections::BTreeMap;
 
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit, Nonce, Tag, aead::AeadInPlace};
+use curve25519_dalek::{montgomery::MontgomeryPoint, traits::Identity};
 use sha2::{Digest, Sha256, Sha512};
-use snow::{Builder, HandshakeState, TransportState, params::NoiseParams};
-use zeroize::ZeroizeOnDrop;
+use snow::{
+    Builder, HandshakeState, TransportState,
+    params::{CipherChoice, DHChoice, HashChoice, NoiseParams},
+    resolvers::CryptoResolver,
+    types::{Cipher, Dh, Hash, Random},
+};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+/// Byte length of a ChaCha20-Poly1305 cipher key (RFC 8439 §2.4).
+const CHACHA20_KEY_SIZE: usize = 32;
+/// Byte length of a ChaCha20-Poly1305 nonce (RFC 8439 §2.4).
+const CHACHA20_NONCE_SIZE: usize = 12;
+/// Leading zero bytes in a Noise ChaChaPoly nonce (Noise rev 34 §12.3).
+const NOISE_NONCE_ZERO_PREFIX_LEN: usize = 4;
+/// SHA-512 block length in bytes (FIPS 180-4 §6.4).
+const SHA512_BLOCK_LEN: usize = 128;
+/// SHA-512 digest length in bytes (FIPS 180-4 §6.4).
+const SHA512_HASH_LEN: usize = 64;
 
 use super::{
     BinaryFrame, CPACE_KC2_SUITE, Envelope, FrameError, GRANTS_HASH_SIZE, GrantsHash,
@@ -227,6 +245,230 @@ pub enum OpenError {
     AuthenticatedProtocolViolation(WireError),
 }
 
+/// Noise crypto resolver backed solely by the workspace primitives for the
+/// mandatory RAPP suite (`25519`, `ChaChaPoly`, `SHA512`, OS RNG).
+struct RappCryptoResolver;
+
+impl CryptoResolver for RappCryptoResolver {
+    fn resolve_rng(&self) -> Option<Box<dyn Random>> {
+        Some(Box::new(OsRandom))
+    }
+
+    fn resolve_dh(&self, choice: &DHChoice) -> Option<Box<dyn Dh>> {
+        match *choice {
+            DHChoice::Curve25519 => Some(Box::<Dh25519>::default()),
+            _ => None,
+        }
+    }
+
+    fn resolve_hash(&self, choice: &HashChoice) -> Option<Box<dyn Hash>> {
+        match *choice {
+            HashChoice::SHA512 => Some(Box::<HashSha512>::default()),
+            _ => None,
+        }
+    }
+
+    fn resolve_cipher(&self, choice: &CipherChoice) -> Option<Box<dyn Cipher>> {
+        match *choice {
+            CipherChoice::ChaChaPoly => Some(Box::<CipherChaChaPoly>::default()),
+            _ => None,
+        }
+    }
+}
+
+struct OsRandom;
+
+impl Random for OsRandom {
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), snow::Error> {
+        getrandom::fill(dest).map_err(|_| snow::Error::Rng)
+    }
+}
+
+#[derive(Default, ZeroizeOnDrop)]
+struct Dh25519 {
+    privkey: [u8; X25519_KEY_SIZE],
+    pubkey: [u8; X25519_KEY_SIZE],
+}
+
+impl Dh25519 {
+    fn derive_pubkey(&mut self) {
+        self.pubkey = MontgomeryPoint::mul_base_clamped(self.privkey).to_bytes();
+    }
+}
+
+impl Dh for Dh25519 {
+    fn name(&self) -> &'static str {
+        "25519"
+    }
+
+    fn pub_len(&self) -> usize {
+        X25519_KEY_SIZE
+    }
+
+    fn priv_len(&self) -> usize {
+        X25519_KEY_SIZE
+    }
+
+    fn set(&mut self, privkey: &[u8]) {
+        assert_eq!(
+            privkey.len(),
+            X25519_KEY_SIZE,
+            "X25519 private key must match X25519_KEY_SIZE"
+        );
+        self.privkey.copy_from_slice(privkey);
+        self.derive_pubkey();
+    }
+
+    fn generate(&mut self, rng: &mut dyn Random) -> Result<(), snow::Error> {
+        let mut bytes = Zeroizing::new([0_u8; X25519_KEY_SIZE]);
+        rng.try_fill_bytes(bytes.as_mut())?;
+        self.privkey.copy_from_slice(bytes.as_ref());
+        self.derive_pubkey();
+        Ok(())
+    }
+
+    fn pubkey(&self) -> &[u8] {
+        &self.pubkey
+    }
+
+    fn privkey(&self) -> &[u8] {
+        &self.privkey
+    }
+
+    fn dh(&self, pubkey: &[u8], out: &mut [u8]) -> Result<(), snow::Error> {
+        let peer_bytes: [u8; X25519_KEY_SIZE] = pubkey
+            .get(..X25519_KEY_SIZE)
+            .and_then(|slice| slice.try_into().ok())
+            .ok_or(snow::Error::Dh)?;
+        let Some(dest) = out.get_mut(..X25519_KEY_SIZE) else {
+            return Err(snow::Error::Dh);
+        };
+        let shared = Zeroizing::new(MontgomeryPoint(peer_bytes).mul_clamped(self.privkey));
+        if *shared == MontgomeryPoint::identity() {
+            return Err(snow::Error::Dh);
+        }
+        dest.copy_from_slice(shared.as_bytes());
+        Ok(())
+    }
+}
+
+#[derive(Default, ZeroizeOnDrop)]
+struct CipherChaChaPoly {
+    key: [u8; CHACHA20_KEY_SIZE],
+}
+
+impl Cipher for CipherChaChaPoly {
+    fn name(&self) -> &'static str {
+        "ChaChaPoly"
+    }
+
+    fn set(&mut self, key: &[u8; CHACHA20_KEY_SIZE]) {
+        self.key.copy_from_slice(key);
+    }
+
+    fn encrypt(&self, nonce: u64, authtext: &[u8], plaintext: &[u8], out: &mut [u8]) -> usize {
+        let mut nonce_bytes = [0_u8; CHACHA20_NONCE_SIZE];
+        nonce_bytes[NOISE_NONCE_ZERO_PREFIX_LEN..].copy_from_slice(&nonce.to_le_bytes());
+
+        let total_len = plaintext
+            .len()
+            .checked_add(NOISE_TAG_SIZE)
+            .expect("Noise plaintext length plus tag cannot overflow");
+        out[..plaintext.len()].copy_from_slice(plaintext);
+        let tag = ChaCha20Poly1305::new((&self.key).into())
+            .encrypt_in_place_detached(
+                Nonce::from_slice(&nonce_bytes),
+                authtext,
+                &mut out[..plaintext.len()],
+            )
+            .expect("ChaCha20-Poly1305 encryption cannot fail within Noise frame limits");
+        out[plaintext.len()..total_len].copy_from_slice(tag.as_slice());
+
+        total_len
+    }
+
+    fn decrypt(
+        &self,
+        nonce: u64,
+        authtext: &[u8],
+        ciphertext: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, snow::Error> {
+        let Some(message_len) = ciphertext.len().checked_sub(NOISE_TAG_SIZE) else {
+            return Err(snow::Error::Decrypt);
+        };
+        let Some(out_plain) = out.get_mut(..message_len) else {
+            return Err(snow::Error::Decrypt);
+        };
+
+        let mut nonce_bytes = [0_u8; CHACHA20_NONCE_SIZE];
+        nonce_bytes[NOISE_NONCE_ZERO_PREFIX_LEN..].copy_from_slice(&nonce.to_le_bytes());
+
+        out_plain.copy_from_slice(&ciphertext[..message_len]);
+        if ChaCha20Poly1305::new((&self.key).into())
+            .decrypt_in_place_detached(
+                Nonce::from_slice(&nonce_bytes),
+                authtext,
+                out_plain,
+                Tag::from_slice(&ciphertext[message_len..]),
+            )
+            .is_err()
+        {
+            out_plain.zeroize();
+            return Err(snow::Error::Decrypt);
+        }
+
+        Ok(message_len)
+    }
+}
+
+#[derive(Default)]
+struct HashSha512 {
+    hasher: Sha512,
+}
+
+impl Hash for HashSha512 {
+    fn name(&self) -> &'static str {
+        "SHA512"
+    }
+
+    fn block_len(&self) -> usize {
+        SHA512_BLOCK_LEN
+    }
+
+    fn hash_len(&self) -> usize {
+        SHA512_HASH_LEN
+    }
+
+    fn reset(&mut self) {
+        self.hasher = Sha512::new();
+    }
+
+    fn input(&mut self, data: &[u8]) {
+        self.hasher.update(data);
+    }
+
+    fn result(&mut self, out: &mut [u8]) {
+        let mut digest = self.hasher.finalize_reset();
+        out[..SHA512_HASH_LEN].copy_from_slice(&digest);
+        digest.as_mut_slice().zeroize();
+    }
+}
+
+fn noise_builder<'a>(params: NoiseParams) -> Builder<'a> {
+    Builder::with_resolver(params, Box::new(RappCryptoResolver))
+}
+
+/// Construct a `snow` builder wired to the workspace's RAPP crypto resolver.
+///
+/// Exposed only under the test-only `test-vectors` feature so integration tests
+/// can cross-check fixed Noise transcripts against `snow`.
+#[cfg(feature = "test-vectors")]
+#[must_use]
+pub fn snow_builder_for_testing<'a>(params: NoiseParams) -> Builder<'a> {
+    noise_builder(params)
+}
+
 /// Generate a fresh pair-specific X25519 key pair using the Noise resolver.
 ///
 /// # Errors
@@ -235,7 +477,7 @@ pub fn generate_pair_key_material() -> Result<PairKeyMaterial, CryptoError> {
     let params: NoiseParams = MANDATORY_PAIRING_SUITE
         .parse()
         .map_err(|_| CryptoError::Configuration)?;
-    let keypair = Builder::new(params)
+    let mut keypair = noise_builder(params)
         .generate_keypair()
         .map_err(|_| CryptoError::Configuration)?;
     let private_key: [u8; X25519_KEY_SIZE] = keypair
@@ -243,6 +485,7 @@ pub fn generate_pair_key_material() -> Result<PairKeyMaterial, CryptoError> {
         .as_slice()
         .try_into()
         .map_err(|_| CryptoError::InvalidKeyLength)?;
+    keypair.private.zeroize();
     let public_key: [u8; X25519_KEY_SIZE] = keypair
         .public
         .as_slice()
@@ -262,7 +505,7 @@ impl HandshakeChannel {
         let params: NoiseParams = MANDATORY_PAIRING_SUITE
             .parse()
             .map_err(|_| CryptoError::Configuration)?;
-        let builder = Builder::new(params)
+        let builder = noise_builder(params)
             .local_private_key(&parameters.local_keys.private_key)
             .map_err(|_| CryptoError::Configuration)?
             .psk(3, parameters.pairing_secret.expose())
@@ -548,6 +791,17 @@ fn version_value() -> WireValue {
 
 #[cfg(test)]
 mod tests {
+    use snow::{
+        params::{CipherChoice, DHChoice, HashChoice},
+        resolvers::CryptoResolver,
+        types::Cipher,
+    };
+
+    use super::{
+        CHACHA20_KEY_SIZE, CipherChaChaPoly, Dh25519, NOISE_TAG_SIZE, RappCryptoResolver,
+        SHA512_HASH_LEN, X25519_KEY_SIZE,
+    };
+
     /// RAPP v26.11.8 section 4.3 item 1: the pairing prologue on BLE is 145 bytes.
     #[test]
     fn pairing_prologue_matches_the_specified_length() {
@@ -555,5 +809,82 @@ mod tests {
         let prologue = super::pairing_prologue([0xaa; 32], "fi.refineid.rapp.ble")
             .expect("pairing prologue encodes");
         assert_eq!(prologue.len(), BLE_PAIRING_PROLOGUE_LENGTH);
+    }
+
+    #[test]
+    fn resolver_admits_only_mandatory_rapp_primitives() {
+        let resolver = RappCryptoResolver;
+        assert!(resolver.resolve_rng().is_some());
+        assert!(resolver.resolve_dh(&DHChoice::Curve25519).is_some());
+        assert!(resolver.resolve_dh(&DHChoice::Curve448).is_none());
+        assert!(resolver.resolve_cipher(&CipherChoice::ChaChaPoly).is_some());
+        assert!(resolver.resolve_cipher(&CipherChoice::AESGCM).is_none());
+        assert!(resolver.resolve_hash(&HashChoice::SHA512).is_some());
+        assert!(resolver.resolve_hash(&HashChoice::SHA256).is_none());
+        assert!(resolver.resolve_hash(&HashChoice::Blake2s).is_none());
+        assert!(resolver.resolve_hash(&HashChoice::Blake2b).is_none());
+    }
+
+    #[test]
+    fn resolver_dh_rejects_low_order_and_short_buffers() {
+        let mut dh = Dh25519::default();
+        snow::types::Dh::set(&mut dh, &[0x11_u8; X25519_KEY_SIZE]);
+
+        let mut out = [0_u8; X25519_KEY_SIZE];
+        let low_order = [0_u8; X25519_KEY_SIZE];
+        assert!(snow::types::Dh::dh(&dh, &low_order, &mut out).is_err());
+
+        let short_pub = [0x22_u8; X25519_KEY_SIZE - 1];
+        assert!(snow::types::Dh::dh(&dh, &short_pub, &mut out).is_err());
+
+        let mut short_out = [0_u8; X25519_KEY_SIZE - 1];
+        let valid_pub = crate::noise::x25519_public_key(&[0x22_u8; X25519_KEY_SIZE]);
+        assert!(snow::types::Dh::dh(&dh, &valid_pub, &mut short_out).is_err());
+    }
+
+    #[test]
+    fn resolver_cipher_rejects_tampered_and_short_ciphertext_and_wipes_output() {
+        let mut cipher = CipherChaChaPoly::default();
+        cipher.set(&[0x33_u8; CHACHA20_KEY_SIZE]);
+
+        let plaintext = b"rapp-resolver-check";
+        let mut sealed = vec![0_u8; plaintext.len() + NOISE_TAG_SIZE];
+        let sealed_len = cipher.encrypt(0, b"aad", plaintext, &mut sealed);
+        assert_eq!(sealed_len, plaintext.len() + NOISE_TAG_SIZE);
+
+        let mut opened = vec![0_u8; plaintext.len()];
+        let opened_len = cipher
+            .decrypt(0, b"aad", &sealed, &mut opened)
+            .expect("valid ciphertext opens");
+        assert_eq!(&opened[..opened_len], plaintext);
+
+        let mut tampered = sealed.clone();
+        tampered[0] ^= 0x01;
+        opened.fill(0xff);
+        assert!(cipher.decrypt(0, b"aad", &tampered, &mut opened).is_err());
+        assert!(
+            opened.iter().all(|&byte| byte == 0),
+            "failed decryption wipes destination slice"
+        );
+
+        let short_ct = [0_u8; NOISE_TAG_SIZE - 1];
+        assert!(cipher.decrypt(0, b"aad", &short_ct, &mut opened).is_err());
+
+        let mut short_out = vec![0_u8; plaintext.len() - 1];
+        assert!(cipher.decrypt(0, b"aad", &sealed, &mut short_out).is_err());
+    }
+
+    #[test]
+    fn resolver_hash_resets_between_digests() {
+        let mut hasher = RappCryptoResolver
+            .resolve_hash(&HashChoice::SHA512)
+            .expect("SHA512 resolves");
+        let mut first = [0_u8; SHA512_HASH_LEN];
+        let mut second = [0_u8; SHA512_HASH_LEN];
+        hasher.input(b"first-message");
+        hasher.result(&mut first);
+        hasher.input(b"first-message");
+        hasher.result(&mut second);
+        assert_eq!(first, second);
     }
 }

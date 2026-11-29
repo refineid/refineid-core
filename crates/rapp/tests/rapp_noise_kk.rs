@@ -290,7 +290,7 @@ fn test_snow_supports_xxpsk3_sha512() {
     let params: Result<snow::params::NoiseParams, _> =
         "Noise_XXpsk3_25519_ChaChaPoly_SHA512".parse();
     assert!(params.is_ok(), "NoiseParams should parse SHA512");
-    let builder = snow::Builder::new(params.expect("valid params"));
+    let builder = refineid_rapp::snow_builder_for_testing(params.expect("valid params"));
     let static_key = [7u8; 32];
     let hs = builder
         .local_private_key(&static_key)
@@ -309,13 +309,13 @@ fn test_snow_supports_xxpsk3_sha512() {
 fn test_snow_supports_kk_sha512() {
     let params: Result<snow::params::NoiseParams, _> = "Noise_KK_25519_ChaChaPoly_SHA512".parse();
     assert!(params.is_ok(), "NoiseParams should parse KK SHA512");
-    let init_builder = snow::Builder::new(
+    let init_builder = refineid_rapp::snow_builder_for_testing(
         params
             .as_ref()
             .expect("NoiseParams should parse KK SHA512")
             .clone(),
     );
-    let resp_builder = snow::Builder::new(
+    let resp_builder = refineid_rapp::snow_builder_for_testing(
         params
             .as_ref()
             .expect("NoiseParams should parse KK SHA512")
@@ -559,7 +559,7 @@ fn test_standard_noise_kk_vector_matches_snow_implementation() {
     let spr = hex::decode("0faa684ed28867b97f4a6a2dee5df8ce974e76b7018e3f22a1c4cf2678570f20")
         .expect("decode spr");
 
-    let mut init = snow::Builder::new(p.clone())
+    let mut init = refineid_rapp::snow_builder_for_testing(p.clone())
         .local_private_key(&si)
         .expect("init priv")
         .remote_public_key(&spr)
@@ -570,7 +570,7 @@ fn test_standard_noise_kk_vector_matches_snow_implementation() {
         .build_initiator()
         .expect("init build");
 
-    let mut resp = snow::Builder::new(p)
+    let mut resp = refineid_rapp::snow_builder_for_testing(p)
         .local_private_key(&sr)
         .expect("resp priv")
         .remote_public_key(&spi)

@@ -14,6 +14,9 @@ doctest = false
 [lints]
 workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+
 # The loop bound `cargo kani` checks the proof harnesses in
 # src/proofs.rs under: two more than the longest input a harness walks
 # (MAX_INPUT_LEN), as a harness walks every length from zero to that

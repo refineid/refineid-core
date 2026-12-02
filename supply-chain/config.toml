@@ -375,9 +375,29 @@ criteria = "safe-to-deploy"
 version = "1.0.107"
 criteria = "safe-to-deploy"
 
+[[exemptions.proptest]]
+version = "1.12.0"
+criteria = "safe-to-run"
+notes = "Dev-only property testing framework; never linked into release artifacts."
+
 [[exemptions.r-efi]]
 version = "6.0.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.rand]]
+version = "0.10.4"
+criteria = "safe-to-run"
+notes = "Transitive dev-only dependency of proptest."
+
+[[exemptions.rand_xorshift]]
+version = "0.5.0"
+criteria = "safe-to-run"
+notes = "Transitive dev-only dependency of proptest."
+
+[[exemptions.regex-syntax]]
+version = "0.8.12"
+criteria = "safe-to-run"
+notes = "Transitive dev-only dependency of proptest."
 
 [[exemptions.rfc6979]]
 version = "0.6.0"

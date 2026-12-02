@@ -27,7 +27,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "26.11.29"
+version = "26.12.2"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Petri Koistinen"]
@@ -127,6 +127,8 @@ snow = { version = "0.10", default-features = false }
 # `bindings` feature only; platform apps consume the staticlib.
 uniffi = "0.32"
 syn = { version = "2", features = ["full", "visit"] }
+# Property-based testing for border codecs and state machines (dev-only).
+proptest = { version = "1", default-features = false, features = ["std"] }
 trybuild = "1"
 walkdir = "2"
 zeroize = { version = "1", features = ["zeroize_derive"] }

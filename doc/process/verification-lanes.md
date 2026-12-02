@@ -12,6 +12,8 @@ other defect; it does not hold a merge on its own.
 |------|------|--------------------------|-----------------|
 | miri | `cargo +nightly miri test` | the pure parsing crates | the tests execute without undefined behaviour under the interpreter |
 | fuzz | cargo-fuzz (libFuzzer) | `fuzz/` targets, one per border constructor | arbitrary bytes never make a constructor panic; round trips hold |
+| coverage | `cargo llvm-cov` | the workspace tests, including `proptest` suites with raised `PROPTEST_CASES` | measures line and branch reach across the workspace |
+| mutants | `cargo mutants` | the pure protocol and parsing crates | catches surviving mutations where assertions miss a changed branch or condition |
 | kani | Kani bounded model checker | `#[cfg(kani)]` harnesses beside each border constructor | the same claims as fuzzing, proved for every input up to a named bound |
 | proverif | ProVerif | `doc/protocols/models/*.pv` | RAPP secrecy and authentication properties, each tied to the STPA record |
 | tamarin | Tamarin | `doc/protocols/models/*.spthy` | the same properties under a second prover |

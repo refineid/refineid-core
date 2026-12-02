@@ -379,9 +379,10 @@ The derivation check, run with a timeout long enough to finish, reports
 variables that the rules' premises cannot derive: `nm` in
 `Custodian_Pairing_Hello` and `fp`, `nmc`, `present`, `reader` and
 `rnonce` in `Requester_Session_Ready`. The runs above and the nightly
-lane disable the check, since a rule's non-derivable variables are
-accepted here; refineid-core issue #431 records the two rules and the
-lemmas without a result.
+lane disable the check with `--derivcheck-timeout=0`: the six variables
+are an open model defect, not an assessment that they are harmless, and
+refineid-core issue #431 records the two rules and the lemmas without a
+result.
 
 The nightly lane (`script/run-proofs.sh --lane tamarin` in the release
 repository) proves the lemmas recorded as verified above, one run per

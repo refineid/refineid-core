@@ -1009,7 +1009,7 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "refineid-apdu"
-version = "26.11.29"
+version = "26.12.2"
 dependencies = [
  "refineid-build-number",
  "serde",
@@ -1019,11 +1019,11 @@ dependencies = [
 
 [[package]]
 name = "refineid-atr"
-version = "26.11.29"
+version = "26.12.2"
 
 [[package]]
 name = "refineid-auth"
-version = "26.11.29"
+version = "26.12.2"
 dependencies = [
  "getrandom",
  "hmac",
@@ -1039,15 +1039,15 @@ dependencies = [
 
 [[package]]
 name = "refineid-ber"
-version = "26.11.29"
+version = "26.12.2"
 
 [[package]]
 name = "refineid-build-number"
-version = "26.11.29"
+version = "26.12.2"
 
 [[package]]
 name = "refineid-ccid"
-version = "26.11.29"
+version = "26.12.2"
 dependencies = [
  "refineid-apdu",
  "refineid-atr",
@@ -1056,7 +1056,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-cms"
-version = "26.11.29"
+version = "26.12.2"
 dependencies = [
  "base64ct",
  "const-oid",
@@ -1076,7 +1076,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-digest"
-version = "26.11.29"
+version = "26.12.2"
 dependencies = [
  "md-5",
  "sha1",
@@ -1085,7 +1085,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-doc-sign"
-version = "26.11.29"
+version = "26.12.2"
 dependencies = [
  "base64ct",
  "const-oid",
@@ -1114,7 +1114,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-emrtd"
-version = "26.11.29"
+version = "26.12.2"
 dependencies = [
  "refineid-apdu",
  "refineid-ber",
@@ -1122,7 +1122,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-pace"
-version = "26.11.29"
+version = "26.12.2"
 dependencies = [
  "aes 0.9.4",
  "bp384",
@@ -1145,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-pcsc"
-version = "26.11.29"
+version = "26.12.2"
 dependencies = [
  "pcsc",
  "refineid-apdu",
@@ -1154,7 +1154,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-pkcs11"
-version = "26.11.29"
+version = "26.12.2"
 dependencies = [
  "getrandom",
  "hex",
@@ -1175,7 +1175,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-pkcs15"
-version = "26.11.29"
+version = "26.12.2"
 dependencies = [
  "refineid-apdu",
  "refineid-ber",
@@ -1184,7 +1184,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-rapp"
-version = "26.11.29"
+version = "26.12.2"
 dependencies = [
  "chacha20poly1305",
  "curve25519-dalek",
@@ -1205,14 +1205,14 @@ dependencies = [
 
 [[package]]
 name = "refineid-remote"
-version = "26.11.29"
+version = "26.12.2"
 dependencies = [
  "refineid-digest",
 ]
 
 [[package]]
 name = "refineid-scs"
-version = "26.11.29"
+version = "26.12.2"
 dependencies = [
  "aes-gcm",
  "base64ct",
@@ -1229,7 +1229,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-sign"
-version = "26.11.29"
+version = "26.12.2"
 dependencies = [
  "refineid-apdu",
  "refineid-auth",
@@ -1241,7 +1241,7 @@ dependencies = [
 
 [[package]]
 name = "refineid-x509"
-version = "26.11.29"
+version = "26.12.2"
 dependencies = [
  "refineid-ber",
 ]
@@ -1492,9 +1492,9 @@ checksum = "e8e2fb0f499abb4d162f2bedad68f5ef91a1682b5a03596ddb67efd37768d100"
 
 [[package]]
 name = "snow"
-version = "0.10.0"
+version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "599b506ccc4aff8cf7844bc42cf783009a434c1e26c964432560fb6d6ad02d82"
+checksum = "9cdc2f454d9ede9afabf52b058a4b871c856df58efb1ffa8ea1e67e32c40c42f"
 dependencies = [
  "rustc_version",
  "subtle",
@@ -1900,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "26.11.29"
+version = "26.12.2"
 dependencies = [
  "proc-macro2",
  "rustc_lexer",

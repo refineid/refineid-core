@@ -472,7 +472,7 @@ version = "0.3.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.snow]]
-version = "0.10.0"
+version = "0.10.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.spki]]

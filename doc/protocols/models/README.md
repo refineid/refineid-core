@@ -375,6 +375,18 @@ untimed and successful: 13 s, peak 0.77 GiB; `pin1_secret` and
 | `no_service_after_revocation` (`-D=REVOCATION`) | no result: out of memory after 289 s |
 | `executable_signature` | no result: out of memory after 160 s in the earlier single theory |
 
+The derivation check, given enough time to finish, reports variables that
+their premises cannot derive: `nm` in `Custodian_Pairing_Hello` and `fp`,
+`nmc`, `present`, `reader` and `rnonce` in `Requester_Session_Ready`. The
+runs above take the check untimed. refineid-core issue #431 records the
+two rules and the lemmas without a result.
+
+The nightly lane (`script/run-proofs.sh --lane tamarin` in the release
+repository) proves the lemmas recorded as verified above, one run per
+model with each lemma named on the command line, and reports the others
+as open. Every lemma of a model is on one list or the other, so a lemma
+added with no result fails the lane instead of passing unnoticed.
+
 The single-theory Tamarin model these two files replace never reached a
 lemma. Its first run was stopped after 4 h 51 min, Tamarin having used
 8 s of CPU and Maude the rest. In a run that logged Maude's input and

@@ -21,6 +21,7 @@ refineid-build-number.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 refineid-build-number.workspace = true
 serde.workspace = true
 trybuild.workspace = true

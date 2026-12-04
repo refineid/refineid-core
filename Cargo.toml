@@ -27,7 +27,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "26.12.2"
+version = "26.12.4"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Petri Koistinen"]

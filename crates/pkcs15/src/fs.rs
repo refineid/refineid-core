@@ -1499,25 +1499,105 @@ pub trait Pkcs15Ops: CardTransport {
 
 impl<T: CardTransport + ?Sized> Pkcs15Ops for T {}
 
-/// Issue one READ BINARY at `offset` for `want` bytes. If the card
-/// answers a specific-length request (`want != 00`) with
+/// Minimum short-APDU READ BINARY length probed during EOF binary search.
+const MIN_EXACT_READ_LEN: u8 = 1;
+/// Maximum short-APDU READ BINARY length strictly below `Le=00` (256 bytes).
+const MAX_EXACT_READ_LEN: u8 = u8::MAX;
+/// Divisor for binary-search midpoint calculation.
+const BINARY_SEARCH_DIVISOR: u8 = 2;
+/// Length of an ISO/IEC 7816-4 status word (SW1, SW2) in bytes.
+const STATUS_WORD_BYTES: usize = 2;
+/// Status word bytes for `6282` (`StatusWord::EndOfFile`).
+const SW_END_OF_FILE_BYTES: [u8; STATUS_WORD_BYTES] = StatusWord::EndOfFile.as_u16().to_be_bytes();
+
+/// Issue one READ BINARY at `offset` for `want` bytes.
+///
+/// If the card answers a specific-length request (`want != 00`) with
 /// [`StatusWord::EndOfFile`] and no body -- as observed on 2025
 /// Estonian eID cards whenever fewer than `want` bytes remain at any
 /// offset -- retry once at the same offset with [`READ_LE_256`], the
 /// full short-response window.
+///
+/// Over PACE secure messaging (`CLA=0C`), Thales MultiApp v5.1 (EstEID
+/// 2025) also answers `Le=00` (`DO'97' = 00`, 256 bytes) with empty
+/// `6282` whenever fewer than 256 bytes remain. When both probes return
+/// empty `6282`, binary-search the exact remaining length in
+/// `1..upper_bound` (at most 8 short reads) and return the final bytes
+/// with `6282` when exact EOF is confirmed.
 fn read_chunk_with_eof_retry<T: CardTransport + ?Sized>(
     transport: &mut T,
     offset: usize,
     want: u8,
 ) -> Result<ResponseApdu, Pkcs15Error<T::Error>> {
     let response = read_chunk(transport, offset, want)?;
-    if want != READ_LE_256
-        && response.body.is_empty()
-        && matches!(response.status_word(), StatusWord::EndOfFile)
-    {
-        return read_chunk(transport, offset, READ_LE_256);
+    if !(response.body.is_empty() && matches!(response.status_word(), StatusWord::EndOfFile)) {
+        return Ok(response);
     }
-    Ok(response)
+    if want != READ_LE_256 {
+        let retry = read_chunk(transport, offset, READ_LE_256)?;
+        if !(retry.body.is_empty() && matches!(retry.status_word(), StatusWord::EndOfFile)) {
+            return Ok(retry);
+        }
+    }
+    let upper_bound = if want == READ_LE_256 {
+        MAX_EXACT_READ_LEN
+    } else if want <= MIN_EXACT_READ_LEN {
+        return Ok(response);
+    } else {
+        want - 1
+    };
+    read_exact_remaining_by_binary_search(transport, offset, upper_bound, response)
+}
+
+/// Binary-search the exact remaining length at `offset` in `1..=upper_bound`
+/// after both `want` and `Le=00` returned empty `6282`.
+fn read_exact_remaining_by_binary_search<T: CardTransport + ?Sized>(
+    transport: &mut T,
+    offset: usize,
+    upper_bound: u8,
+    empty_eof: ResponseApdu,
+) -> Result<ResponseApdu, Pkcs15Error<T::Error>> {
+    let mut lo = MIN_EXACT_READ_LEN;
+    let mut hi = upper_bound;
+    let mut best: Option<(u8, ResponseApdu, bool)> = None;
+    let mut saw_eof_above_best = false;
+
+    while lo <= hi {
+        let mid = lo + (hi - lo) / BINARY_SEARCH_DIVISOR;
+        let probe = read_chunk(transport, offset, mid)?;
+        match probe.status_word() {
+            StatusWord::Success => {
+                if probe.body.is_empty() {
+                    return Ok(probe);
+                }
+                let got_short = probe.body.len() < usize::from(mid);
+                best = Some((mid, probe, got_short));
+                if got_short || mid == hi {
+                    break;
+                }
+                lo = mid + 1;
+            }
+            StatusWord::EndOfFile if probe.body.is_empty() => {
+                saw_eof_above_best = true;
+                if mid <= MIN_EXACT_READ_LEN {
+                    break;
+                }
+                hi = mid - 1;
+            }
+            _ => return Ok(probe),
+        }
+    }
+
+    match best {
+        Some((best_mid, mut found, got_short)) => {
+            if !got_short && (saw_eof_above_best || best_mid == upper_bound) {
+                found.sw1 = SW_END_OF_FILE_BYTES[0];
+                found.sw2 = SW_END_OF_FILE_BYTES[1];
+            }
+            Ok(found)
+        }
+        None => Ok(empty_eof),
+    }
 }
 
 /// Issue one READ BINARY at `offset` for `want` bytes.

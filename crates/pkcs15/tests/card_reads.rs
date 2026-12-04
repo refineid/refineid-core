@@ -1505,3 +1505,119 @@ fn read_binary_confirmed_accepts_empty_file_6b00_at_offset_zero() {
     assert!(content.is_empty());
     transport.assert_drained();
 }
+
+/// Models Thales MultiApp v5.1 (EstEID 2025) over PACE secure messaging:
+/// any `READ BINARY` whose `Le` (`00` meaning 256) exceeds the remaining
+/// file bytes answers `6282` (`EndOfFile`) with an empty body.
+struct StrictSmReadCard {
+    file: Vec<u8>,
+    reads: usize,
+}
+
+impl CardTransport for StrictSmReadCard {
+    type Error = &'static str;
+
+    fn transmit(&mut self, command: &CommandApdu) -> Result<TransportOutcome, Self::Error> {
+        const INS_INDEX: usize = 1;
+        const P1_INDEX: usize = 2;
+        const P2_INDEX: usize = 3;
+        const LE_INDEX: usize = 4;
+        const INS_READ_BINARY: u8 = 0xB0;
+        const FULL_SHORT_WINDOW: usize = 256;
+
+        let bytes = command.as_bytes();
+        assert_eq!(bytes[INS_INDEX], INS_READ_BINARY);
+        self.reads += 1;
+        let offset = (usize::from(bytes[P1_INDEX]) << u8::BITS) | usize::from(bytes[P2_INDEX]);
+        let le_wire = bytes[LE_INDEX];
+        let want = if le_wire == 0 {
+            FULL_SHORT_WINDOW
+        } else {
+            usize::from(le_wire)
+        };
+        let remaining = self.file.len().saturating_sub(offset);
+        if want > remaining {
+            return Ok(TransportOutcome::Response(response(
+                &[],
+                StatusWord::EndOfFile,
+            )));
+        }
+        Ok(TransportOutcome::Response(ok_response(
+            &self.file[offset..offset + want],
+        )))
+    }
+
+    fn transmit_credential(
+        &mut self,
+        _command: CredentialCommand,
+    ) -> Result<TransportOutcome, Self::Error> {
+        Err("no credential command expected")
+    }
+}
+
+#[test]
+fn read_binary_confirmed_recovers_short_files_when_both_chunk_and_le_256_return_empty_6282() {
+    const BOUNDARY_SHORT_LEN: usize = (READ_CHUNK_LEN as usize) - 1;
+    const SHORT_ODF_LEN: usize = 36;
+    const DOC_NUMBER_LEN: usize = 9;
+    const SINGLE_BYTE_LEN: usize = 1;
+    const EMPTY_LEN: usize = 0;
+    const MAX_BINARY_SEARCH_READS: usize = 12;
+    const ALPHABET_LEN: usize = 26;
+
+    for len in [
+        EMPTY_LEN,
+        SINGLE_BYTE_LEN,
+        DOC_NUMBER_LEN,
+        SHORT_ODF_LEN,
+        BOUNDARY_SHORT_LEN,
+    ] {
+        let payload: Vec<u8> = (0..len)
+            .map(|i| b'A' + u8::try_from(i % ALPHABET_LEN).expect("modulo 26 fits in u8"))
+            .collect();
+        let mut card = StrictSmReadCard {
+            file: payload.clone(),
+            reads: 0,
+        };
+        let content = card
+            .read_binary_confirmed()
+            .expect("binary search recovers exact file content");
+        assert_eq!(content.end(), FileEnd::Confirmed);
+        assert_eq!(content.as_bytes(), payload.as_slice());
+        assert!(
+            card.reads <= MAX_BINARY_SEARCH_READS,
+            "expected bounded binary search reads for len={len}, got {}",
+            card.reads
+        );
+    }
+}
+
+#[test]
+fn read_binary_confirmed_propagates_security_error_during_eof_binary_search() {
+    const READ_LE_256: u8 = 0x00;
+    const FIRST_MID: u8 = 1 + ((READ_CHUNK_LEN - 1) - 1) / 2;
+
+    let mut transport = ScriptedTransport::new(vec![
+        (
+            read_wire(0, READ_CHUNK_LEN),
+            response(&[], StatusWord::EndOfFile),
+        ),
+        (
+            read_wire(0, READ_LE_256),
+            response(&[], StatusWord::EndOfFile),
+        ),
+        (
+            read_wire(0, FIRST_MID),
+            response(&[], StatusWord::SecurityNotSatisfied),
+        ),
+    ]);
+
+    let err = transport
+        .read_binary_confirmed()
+        .expect_err("security error during binary search must propagate");
+    assert!(matches!(
+        err,
+        Pkcs15Error::Status(StatusWord::SecurityNotSatisfied)
+    ));
+    transport.assert_drained();
+}

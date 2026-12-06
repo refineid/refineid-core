@@ -7,6 +7,13 @@
 
 set -eu
 
+git_dir=$(git rev-parse --path-format=absolute --git-dir)
+common_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+if [ "$git_dir" = "$common_dir" ] || [ "$(git branch --show-current)" = "main" ]; then
+    echo "Refusing commit in main checkout or on main; use a worktree under ../wt/." >&2
+    exit 1
+fi
+
 root=$(git rev-parse --show-toplevel)
 
 # Only an entirely prose-only staged change takes the documentation lane.

@@ -9,24 +9,30 @@ any store that survives the process, a device restart, card removal, or
 RAPP identity removal.** (An OS-reaped process component such as macOS
 CryptoTokenKit extension memory is process memory, not storage.)
 
-## Retry floor (never lock the card)
+## Retry floor (never spend the last try)
 
-Before any command that can spend a PIN1, PIN2, PUK, or activation-code
-try (`VERIFY`, `CHANGE REFERENCE DATA`, `RESET RETRY COUNTER`, org-card
-PUK `VERIFY`, or PACE with PIN/PUK), `refineid-auth` probes the card's
-tries left without spending one and enforces `check_retry_floor`:
+RefineID never spends a credential's last try, regardless of card
+profile (FINEID 5-try or Estonian eID 3-try). Before any command that
+can spend a PIN1, PIN2, PUK, or activation-code try (`VERIFY`,
+`CHANGE REFERENCE DATA`, `RESET RETRY COUNTER`, org-card PUK `VERIFY`,
+or PACE with PIN/PUK), `refineid-auth` (`check_retry_floor_with_scheme`)
+probes the card's tries left without spending one:
 
-- **Refused:** 1 or 2 tries left, or any unreadable count (missing
-  counter, count > 5, or PUK reported verified with no remaining count).
-  Send nothing; report credential and tries left only (RAPP returns
+- **Refused:** 1 try left (the last attempt — for PIN1, PIN2, PUK, and
+  activation code alike), or any unreadable count (missing counter,
+  count above the card profile's retry limit — 5 on FINEID, 3 on
+  Estonian eID — or PUK reported verified with no remaining count). Send
+  nothing; report credential and tries left only (RAPP returns
   `retry_floor`, RAPP v26.11.8 §10.2).
-- **Sent:** 3, 4, or 5 tries left; PIN1/PIN2 verified in current
-  security context; or 0 tries left / blocked (the card answers without
-  spending a try, preserving card-allowed PUK/activation recovery).
-- **PUK:** floored on the PUK's own counter regardless of PIN counters
-  (so PIN unblock stays available when PINs are blocked). Over PACE,
-  `MSE:Set AT` supplies the initial counter and each refusal lowers the
-  channel's tracked count ([PACE](../reference/pace.md)).
+- **Sent:** 2 or more tries left (within the profile's limit); PIN1/PIN2
+  verified in current security context; or 0 tries left / blocked (the
+  card answers without spending a try, preserving card-allowed
+  recovery).
+- **PUK recovery:** allowed at any PIN1/PIN2 counter (0, blocked, 1, or
+  higher) and gated solely by the PUK's own counter — only the last PUK
+  try (or an unreadable PUK counter) is refused. Over PACE, `MSE:Set AT`
+  supplies the initial counter and each refusal lowers the channel's
+  tracked count ([PACE](../reference/pace.md)).
 
 ## PIN2: per signature or batch
 
@@ -49,11 +55,12 @@ or qualified signing):
 - Re-presented per operation unless a fresh card probe reports PIN1
   already verified in session (FINEID S1 v4.2 §3.5). Never assume
   verification state.
-- Holding is permitted **only** when the PIN1 counter is at its 5-try
-  limit (or reported verified in session). An entry entered at 3–4 tries
-  left may be held only *after* card-confirmed success resets the
-  counter to 5. Bound to full card token ID and PIN1 auth role only (no
-  PIN management or PIN2).
+- Holding is permitted **only** when the PIN1 counter is at the card
+  profile's full retry limit (5 on FINEID, 3 on Estonian eID) or
+  reported verified in session (`pin1_status_permits_reusable_cache`).
+  An entry entered below full may be held only *after* card-confirmed
+  success resets the counter to its full limit. Bound to full card token
+  ID and PIN1 auth role only (no PIN management or PIN2).
 - **Destructive checkout:** atomically remove from held state -> run one
   operation -> restore only on card-confirmed success, or after a
   transport/NFC glitch once a subsequent retry-counter probe confirms
@@ -77,7 +84,8 @@ Destroy held PIN1 immediately on:
 - wrong, blocked, or malformed PIN response, or decremented retry count;
 - process exit, device restart, user clear, or forgotten RAPP identity
   (computer holds only a logged-in flag, never PIN1);
-- any probe reporting anything other than 5 tries left or PIN1 verified.
+- any probe reporting anything other than the card profile's full retry
+  limit or PIN1 verified.
 
 Negative memory of card-rejected candidates may keep only a keyed,
 constant-time-comparable fingerprint bound to full card ID and PIN role

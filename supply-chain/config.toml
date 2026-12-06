@@ -19,6 +19,18 @@ url = "https://raw.githubusercontent.com/divviup/libprio-rs/main/supply-chain/au
 [imports.mozilla]
 url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
 
+[policy.askama]
+audit-as-crates-io = false
+
+[policy.askama_derive]
+audit-as-crates-io = false
+
+[policy.askama_macros]
+audit-as-crates-io = false
+
+[policy.askama_parser]
+audit-as-crates-io = false
+
 [[exemptions.aead]]
 version = "0.5.2"
 criteria = "safe-to-deploy"
@@ -47,22 +59,6 @@ criteria = "safe-to-deploy"
 version = "1.0.104"
 criteria = "safe-to-deploy"
 
-[[exemptions.askama]]
-version = "0.16.1"
-criteria = "safe-to-deploy"
-
-[[exemptions.askama_derive]]
-version = "0.16.1"
-criteria = "safe-to-deploy"
-
-[[exemptions.askama_macros]]
-version = "0.16.1"
-criteria = "safe-to-deploy"
-
-[[exemptions.askama_parser]]
-version = "0.16.1"
-criteria = "safe-to-deploy"
-
 [[exemptions.async-trait]]
 version = "0.1.92"
 criteria = "safe-to-deploy"
@@ -77,10 +73,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.base64ct]]
 version = "1.8.3"
-criteria = "safe-to-deploy"
-
-[[exemptions.basic-toml]]
-version = "0.1.10"
 criteria = "safe-to-deploy"
 
 [[exemptions.bitflags]]

@@ -36,7 +36,8 @@ rest was an idiom.
   handshake, loudly, instead of half-working. The document version is
   the wire version: one stamp, moved together, with the document, its
   state machine, corpora and models renamed to it and every citation
-  following, in both repositories at once.
+  following (`refineid-core` merges first, then `refineid-apple` follows
+  immediately).
 - **Bilingual where it pays.** The protocol, the cryptography and the
   card commands are implemented twice. Platform glue (user interface,
   key storage, system services) is per platform anyway and gains nothing

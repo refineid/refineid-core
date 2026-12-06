@@ -352,14 +352,14 @@ signature; the card refused, and Alice reported the outcome as unknown.
 
 **The good day.** A remembered PIN ends when the card refuses it. Alice
 reads the tries left before any PIN command, and again after any
-outcome she could not see; with two or one tries left, or a count she
+outcome she could not see; with one try left (the last attempt), or a count she
 cannot read, she sends nothing and tells Carol why. With no tries left
 the card answers for itself and spends nothing. She checks PIN 1 before
 every signature.
 A refusal is reported as a refusal.
 
 **Lesson:** a PIN try is Carol's, not the software's. Never spend one on
-a guess, and keep the last two for Ivan, the card issuer, whose
+a guess, and keep the last try for Ivan, the card issuer, whose
 unblocking key works outside RAPP.
 
 - L-2; H-1, H-5. UCA-121, UCA-35, UCA-47, UCA-41.

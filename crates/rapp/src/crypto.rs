@@ -845,11 +845,13 @@ mod tests {
 
         let plaintext = b"rapp-resolver-check";
         let mut sealed = vec![0_u8; plaintext.len() + NOISE_TAG_SIZE];
+        // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test nonce counter.
         let sealed_len = cipher.encrypt(0, b"aad", plaintext, &mut sealed);
         assert_eq!(sealed_len, plaintext.len() + NOISE_TAG_SIZE);
 
         let mut opened = vec![0_u8; plaintext.len()];
         let opened_len = cipher
+            // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test nonce counter.
             .decrypt(0, b"aad", &sealed, &mut opened)
             .expect("valid ciphertext opens");
         assert_eq!(&opened[..opened_len], plaintext);
@@ -857,6 +859,7 @@ mod tests {
         let mut tampered = sealed.clone();
         tampered[0] ^= 0x01;
         opened.fill(0xff);
+        // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test nonce counter.
         assert!(cipher.decrypt(0, b"aad", &tampered, &mut opened).is_err());
         assert!(
             opened.iter().all(|&byte| byte == 0),
@@ -864,9 +867,11 @@ mod tests {
         );
 
         let short_ct = [0_u8; NOISE_TAG_SIZE - 1];
+        // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test nonce counter.
         assert!(cipher.decrypt(0, b"aad", &short_ct, &mut opened).is_err());
 
         let mut short_out = vec![0_u8; plaintext.len() - 1];
+        // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test nonce counter.
         assert!(cipher.decrypt(0, b"aad", &sealed, &mut short_out).is_err());
     }
 
@@ -944,10 +949,12 @@ mod tests {
             aead::{Aead, Payload},
         };
 
+        // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test key fixture.
         let key = [0x42_u8; CHACHA20_KEY_SIZE];
         let mut cipher = CipherChaChaPoly::default();
         cipher.set(&key);
 
+        // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test nonce counter.
         let nonce_counter: u64 = 0x0102_0304_0506_0708;
         let aad = b"noise-aad";
         let plaintext = b"noise-asymmetric-nonce";
@@ -955,6 +962,7 @@ mod tests {
         let written = cipher.encrypt(nonce_counter, aad, plaintext, &mut actual);
         assert_eq!(written, actual.len());
 
+        // codeql[rust/hard-coded-cryptographic-value]: Noise 4-byte zero nonce prefix in reference test vector.
         let mut expected_nonce = [0_u8; super::CHACHA20_NONCE_SIZE];
         expected_nonce[super::NOISE_NONCE_ZERO_PREFIX_LEN..]
             .copy_from_slice(&nonce_counter.to_le_bytes());
@@ -971,6 +979,7 @@ mod tests {
 
         // Noise rev 34 section 4.2 rekey: ENCRYPT(k, 2^64-1, "", zeros(32))[..32].
         cipher.rekey();
+        // codeql[rust/hard-coded-cryptographic-value]: Noise rev 34 s4.2 rekey nonce prefix in reference test vector.
         let mut max_nonce = [0_u8; super::CHACHA20_NONCE_SIZE];
         max_nonce[super::NOISE_NONCE_ZERO_PREFIX_LEN..].copy_from_slice(&u64::MAX.to_le_bytes());
         let rekey_ct = ChaCha20Poly1305::new((&key).into())
@@ -987,7 +996,9 @@ mod tests {
             .expect("32-byte rekeyed key");
 
         let mut post_rekey_actual = vec![0_u8; plaintext.len() + NOISE_TAG_SIZE];
+        // codeql[rust/hard-coded-cryptographic-value]: Deterministic post-rekey unit-test nonce counter.
         cipher.encrypt(1, aad, plaintext, &mut post_rekey_actual);
+        // codeql[rust/hard-coded-cryptographic-value]: Noise 4-byte zero nonce prefix in reference test vector.
         let mut post_rekey_nonce = [0_u8; super::CHACHA20_NONCE_SIZE];
         post_rekey_nonce[super::NOISE_NONCE_ZERO_PREFIX_LEN..]
             .copy_from_slice(&1_u64.to_le_bytes());

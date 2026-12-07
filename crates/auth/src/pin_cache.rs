@@ -185,6 +185,7 @@ mod tests {
 
     /// Arbitrary fixed fingerprint-key byte, repeated across the key so that
     /// test fingerprints are reproducible without touching the OS random source.
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test fingerprint key fixture.
     const TEST_FINGERPRINT_KEY_BYTE: u8 = 0xA5;
     const DECIMAL_DIGIT_RADIX: u8 = 10;
 

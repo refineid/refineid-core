@@ -61,6 +61,7 @@ impl Sha1 {
     /// Compute the SHA-1 digest of `data` with the `sha1` crate.
     #[must_use]
     pub fn of(data: &[u8]) -> Self {
+        // codeql[rust/weak-sensitive-data-hashing]: Legacy CSCA verification and public-certificate lookup hash only.
         let out = sha1::Sha1::digest(data);
         let mut bytes = [0_u8; SHA1_LEN];
         bytes.copy_from_slice(&out);
@@ -106,6 +107,7 @@ impl Md5 {
     /// Compute the MD5 digest of `data` with the `md-5` crate.
     #[must_use]
     pub fn of(data: &[u8]) -> Self {
+        // codeql[rust/weak-sensitive-data-hashing]: NSS CKA_NSS_CERT_MD5_HASH public-certificate lookup attribute only.
         let out = md5::Md5::digest(data);
         let mut bytes = [0_u8; MD5_LEN];
         bytes.copy_from_slice(&out);

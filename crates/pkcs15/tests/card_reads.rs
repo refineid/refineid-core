@@ -156,6 +156,7 @@ impl CardTransport for ScriptedTransport {
         assert_eq!(
             expected,
             command.as_bytes(),
+            // codeql[rust/cleartext-logging]: Integration-test assertion on a non-credential plain APDU.
             "unexpected command at step {}",
             self.cursor
         );

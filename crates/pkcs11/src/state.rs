@@ -1667,6 +1667,7 @@ mod tests {
             assert_eq!(
                 expected.as_slice(),
                 command.as_bytes(),
+                // codeql[rust/cleartext-logging]: Unit-test assertion on a non-credential probe APDU.
                 "unexpected probe APDU at step {}",
                 self.cursor
             );

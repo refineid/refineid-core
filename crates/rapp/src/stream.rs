@@ -142,6 +142,7 @@ mod tests {
 
     const PRIVATE_BYTE: u8 = 0x11;
     const PEER_BYTE: u8 = 0x22;
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test pairing fixture.
     const PAIR_BYTE: u8 = 0x33;
     const NONCE_BYTE: u8 = 0x44;
 

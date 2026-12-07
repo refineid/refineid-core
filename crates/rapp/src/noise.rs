@@ -84,6 +84,7 @@ impl NoiseCipherState {
         let Some(key) = self.key else {
             return Ok(plaintext.to_vec());
         };
+        // codeql[rust/hard-coded-cryptographic-value]: Noise spec fixes the 4-byte zero prefix before the 64-bit LE counter.
         let mut nonce_bytes = [0_u8; 12];
         nonce_bytes[NONCE_ZERO_PREFIX_LEN..].copy_from_slice(&self.nonce.to_le_bytes());
         let cipher = ChaCha20Poly1305::new((&key).into());
@@ -115,6 +116,7 @@ impl NoiseCipherState {
         if ciphertext.len() < NOISE_TAG_SIZE {
             return Err(CryptoError::NoiseHandshake);
         }
+        // codeql[rust/hard-coded-cryptographic-value]: Noise spec fixes the 4-byte zero prefix before the 64-bit LE counter.
         let mut nonce_bytes = [0_u8; 12];
         nonce_bytes[NONCE_ZERO_PREFIX_LEN..].copy_from_slice(&self.nonce.to_le_bytes());
         let cipher = ChaCha20Poly1305::new((&key).into());
@@ -148,14 +150,12 @@ impl NoiseSymmetricState {
     #[must_use]
     pub fn new(protocol_name: &[u8]) -> Self {
         let h = if protocol_name.len() <= 64 {
+            // codeql[rust/hard-coded-cryptographic-value]: Noise spec zero-pads protocol names up to the hash length.
             let mut buf = [0_u8; 64];
             buf[..protocol_name.len()].copy_from_slice(protocol_name);
             buf
         } else {
-            let digest = Sha512::digest(protocol_name);
-            let mut buf = [0_u8; 64];
-            buf.copy_from_slice(&digest);
-            buf
+            Sha512::digest(protocol_name).into()
         };
         Self {
             chaining_key: h,
@@ -195,10 +195,10 @@ impl NoiseSymmetricState {
         mac2.update(&[2]);
         let output2 = mac2.finalize().into_bytes();
 
-        let mut out1 = [0_u8; 64];
-        let mut out2 = [0_u8; 32];
-        out1.copy_from_slice(&output1);
-        out2.copy_from_slice(&output2[..32]);
+        let out1: [u8; 64] = output1.into();
+        let out2: [u8; 32] = output2[..32]
+            .try_into()
+            .expect("HMAC-SHA512 digest is at least 32 bytes");
         (out1, out2)
     }
 
@@ -248,10 +248,12 @@ impl NoiseSymmetricState {
         mac2.update(&[2]);
         let output2 = mac2.finalize().into_bytes();
 
-        let mut c1 = [0_u8; 32];
-        let mut c2 = [0_u8; 32];
-        c1.copy_from_slice(&output1[..32]);
-        c2.copy_from_slice(&output2[..32]);
+        let c1: [u8; 32] = output1[..32]
+            .try_into()
+            .expect("HMAC-SHA512 digest is at least 32 bytes");
+        let c2: [u8; 32] = output2[..32]
+            .try_into()
+            .expect("HMAC-SHA512 digest is at least 32 bytes");
         (c1, c2)
     }
 }

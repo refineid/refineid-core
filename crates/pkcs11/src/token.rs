@@ -4879,6 +4879,7 @@ mod tests {
             assert_eq!(
                 expected,
                 command.as_bytes(),
+                // codeql[rust/cleartext-logging]: Unit-test assertion on a non-credential plain APDU.
                 "unexpected plain APDU at step {}",
                 self.cursor
             );

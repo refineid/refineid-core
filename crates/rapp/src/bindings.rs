@@ -5154,6 +5154,7 @@ mod routing_binding_tests {
         const NOW_MS: u64 = 1_000;
         const MAXIMUM_LIFETIME_MS: u64 = 300_000;
         const LIFETIME_MS: u64 = 60_000;
+        // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test nonce fixture.
         const NONCE_BYTE: u8 = 0x5a;
         const OPERATION_BYTE: u8 = 0x71;
         const DIGEST_BYTE: u8 = 0xcc;
@@ -5290,6 +5291,7 @@ mod routing_binding_tests {
         }
 
         fn frame(action: RappBridgeAction) -> Vec<u8> {
+            // codeql[rust/cleartext-logging]: Unit-test assertion on a non-secret protocol action.
             assert_eq!(action.kind, RappBridgeActionKind::SendFrame, "{action:?}");
             action.frame.expect("a frame to send")
         }

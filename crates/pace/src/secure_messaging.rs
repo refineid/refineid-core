@@ -677,8 +677,10 @@ mod tests {
     };
 
     /// Non-sentinel test encryption key filler.
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test key fixture.
     const K_ENC_FILL: u8 = 0x42;
     /// Non-sentinel test authentication key filler.
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test key fixture.
     const K_MAC_FILL: u8 = 0x77;
     /// Test key length in bytes.
     const KEY_LEN: usize = 32;

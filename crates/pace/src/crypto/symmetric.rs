@@ -120,8 +120,7 @@ pub fn kdf_aes256(key_material: &[u8], param: KdfParam) -> Aes256Key {
     let counter = u32::from(param.counter());
     hasher.update(counter.to_be_bytes());
     let mut digest = hasher.finalize();
-    let mut key = [0_u8; AES_KEY_LEN];
-    key.copy_from_slice(&digest);
+    let key: [u8; AES_KEY_LEN] = digest.into();
     digest.as_mut_slice().zeroize();
     Aes256Key(key)
 }
@@ -234,6 +233,7 @@ mod tests {
 
     /// AES-256 key from NIST SP 800-38B Example 4 and SP 800-38A
     /// section F.1.5.
+    // codeql[rust/hard-coded-cryptographic-value]: NIST SP 800-38B/38A known-answer test vector.
     const NIST_KEY: [u8; AES_KEY_LEN] = [
         0x60, 0x3D, 0xEB, 0x10, 0x15, 0xCA, 0x71, 0xBE, 0x2B, 0x73, 0xAE, 0xF0, 0x85, 0x7D, 0x77,
         0x81, 0x1F, 0x35, 0x2C, 0x07, 0x3B, 0x61, 0x08, 0xD7, 0x2D, 0x98, 0x10, 0xA3, 0x09, 0x14,

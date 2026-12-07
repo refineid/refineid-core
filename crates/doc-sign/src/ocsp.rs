@@ -175,6 +175,7 @@ impl IssuerKeyHash {
     pub fn from_subject_public_key(spki: &crate::x509::SpkiDer<'_>) -> Self {
         use sha1::Digest as _;
         let mut digest = [0_u8; 20];
+        // codeql[rust/weak-sensitive-data-hashing]: RFC 6960 s4.1.1 mandates SHA-1 over public SPKI for OCSP issuerKeyHash.
         digest.copy_from_slice(&sha1::Sha1::digest(spki.subject_public_key_bits()));
         Self::new(digest)
     }

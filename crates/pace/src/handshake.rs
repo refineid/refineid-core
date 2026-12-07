@@ -115,6 +115,7 @@ const SW_PASSWORD_DEACTIVATED: u16 = 0x6283;
 
 /// All-zero initialisation vector for the encrypted-nonce decryption
 /// (BSI TR-03110-3 section A.5.1.2).
+// codeql[rust/hard-coded-cryptographic-value]: BSI TR-03110-3 sA.5.1.2 mandates an all-zero IV for PACE encrypted-nonce decryption.
 pub(crate) const BSI_TR03110_ZERO_IV: [u8; AES_BLOCK] = [0_u8; AES_BLOCK];
 
 /// The longest encrypted nonce accepted. The chip chooses the nonce
@@ -512,6 +513,7 @@ pub struct Ssc([u8; AES_BLOCK]);
 
 impl Ssc {
     /// The fresh-session counter, all zero.
+    // codeql[rust/hard-coded-cryptographic-value]: ICAO Doc 9303 / BSI TR-03110 mandates an all-zero initial send sequence counter.
     pub const INITIAL: Self = Self([0_u8; AES_BLOCK]);
 
     /// Step the counter by one, big-endian, wrapping at the block
@@ -1128,9 +1130,11 @@ mod tests {
     /// A synthetic PUK: eight ASCII digits, the PUK's shortest length.
     const PUK_TEXT: &[u8] = b"20481632";
     /// A synthetic nonce, one AES block of ASCII.
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test nonce fixture.
     const SYNTHETIC_NONCE: &[u8; NONCE_LEN] = b"synthetic nonce.";
     /// A synthetic nonce, two AES blocks of ASCII, as the organizational
     /// card sends.
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test nonce fixture.
     const TWO_BLOCK_NONCE: &[u8; NONCE_LEN + NONCE_LEN] = b"a two-block synthetic nonce here";
     /// A nonce length that is not a whole number of AES blocks.
     const PART_BLOCK_NONCE_LEN: usize = 24;
@@ -1711,6 +1715,7 @@ mod tests {
         type C = p256::NistP256;
         // The full-width nonce exceeds the P-256 order; split it as
         // high || low and recombine in the scalar field.
+        // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test boundary nonce fixture.
         let nonce = [u8::MAX; super::NONCE_MAX_LEN];
         let (high, low) = nonce.split_at(NONCE_LEN);
         let mut shift = Scalar::<C>::ONE;

@@ -301,6 +301,7 @@ impl RoutingKey {
         profile: TransportProfile,
         random: impl FnOnce(&mut [u8]) -> Result<(), RandomUnavailable>,
     ) -> Result<SessionRouting, RandomUnavailable> {
+        // codeql[rust/hard-coded-cryptographic-value]: Stack buffer overwritten by `random(&mut nonce)?` on the next line.
         let mut nonce = [0_u8; ROUTING_NONCE_SIZE];
         random(&mut nonce)?;
         Ok(SessionRouting {
@@ -432,8 +433,11 @@ mod tests {
 
     const FIRST_PRIVATE: u8 = 0x11;
     const SECOND_PRIVATE: u8 = 0x22;
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test pairing fixture.
     const PAIR_BYTE: u8 = 0x33;
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test nonce fixture.
     const NONCE_BYTE: u8 = 0x44;
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test pairing fixture.
     const OTHER_PAIR_BYTE: u8 = 0x55;
     const EPOCH: u64 = 1_990_560;
     const EPOCH_STEP: u64 = 1;
@@ -526,9 +530,11 @@ mod tests {
     #[test]
     fn the_replay_window_forgets_its_oldest_nonce() {
         let mut cache = RoutingReplayCache::default();
+        // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test replay-window fixture.
         let first = [0_u8; ROUTING_NONCE_SIZE];
         assert!(cache.admit(&first));
         for value in 1..=ROUTING_REPLAY_WINDOW {
+            // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test replay-window counter buffer.
             let mut nonce = [0_u8; ROUTING_NONCE_SIZE];
             nonce[..size_of::<u64>()]
                 .copy_from_slice(&u64::try_from(value).expect("small").to_be_bytes());

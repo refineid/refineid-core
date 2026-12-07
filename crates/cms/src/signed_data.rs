@@ -2517,9 +2517,11 @@ mod tests {
     }
 
     /// A 20-octet salt, the SHA-1 length, ASCII.
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test RSA-PSS salt fixture.
     const KIT_SHORT_PSS_SALT: &[u8] = b"a twenty-octet salt.";
 
     /// The RSA-PSS salt of the kit signatures, ASCII.
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test RSA-PSS salt fixture.
     const KIT_PSS_SALT: &[u8; testkit::PSS_SALT_LEN] = b"synthetic RSA-PSS salt, 32 bytes";
 
     #[test]

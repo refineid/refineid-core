@@ -43,6 +43,7 @@ use refineid_sign::{
 };
 
 /// A synthetic PIN 2, ASCII digits within the organizational bounds.
+// codeql[rust/hard-coded-cryptographic-value]: Synthetic test-only PIN 2 fixture.
 const SYNTHETIC_PIN2: &[u8] = b"246813";
 /// Digest filler byte for the fixtures.
 const DIGEST_FILL: u8 = 0x5A;

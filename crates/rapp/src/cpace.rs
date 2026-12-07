@@ -419,9 +419,9 @@ pub fn hkdf_expand_sha512_32(prk: &[u8; CPACE_PRK_SIZE], info: &[u8]) -> [u8; 32
     mac.update(info);
     mac.update(&[1u8]);
     let result = mac.finalize().into_bytes();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&result[..32]);
-    out
+    result[..32]
+        .try_into()
+        .expect("HMAC-SHA512 digest is at least 32 bytes")
 }
 
 /// Computes a 32-byte mutual confirmation tag (FIRST32 of HMAC-SHA-512) per RAPP v26.11.8 §6.1.3:

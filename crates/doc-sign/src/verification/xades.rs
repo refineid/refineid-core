@@ -2115,6 +2115,7 @@ mod tests {
     /// Serial of the kit TSA.
     const KIT_TSA_SERIAL: u8 = 2;
     /// The salt of the kit RSA-PSS signature.
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test RSA-PSS salt fixture.
     const KIT_PSS_SALT: &[u8; kit::PSS_SALT_LEN] = b"synthetic RSA-PSS salt, 32 bytes";
 
     /// A self-issued kit certificate named `common_name` for `key`.

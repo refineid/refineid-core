@@ -1478,6 +1478,7 @@ mod tests {
     fn pkcs1v15_and_pss_round_trip_and_reject_tampering() {
         const MESSAGE: &[u8] = b"refineid rsa verification round-trip";
         const TAMPERED_MESSAGE: &[u8] = b"refineid rsa verification tampered";
+        // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test RSA-PSS salt fixture.
         const SALT_FILL_BYTE: u8 = 0x5A;
 
         let signing_key = TestKey::rsa_2048();

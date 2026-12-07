@@ -123,6 +123,7 @@ mod tests {
     use crate::values;
 
     /// A fixed transaction key for the round-trip.
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test JWE key fixture.
     const KEY: [u8; values::TRANSACTION_KEY_LENGTH] = *b"0123456789abcdef0123456789abcdef";
 
     /// Flips the key's first octet for the wrong-key refusal.

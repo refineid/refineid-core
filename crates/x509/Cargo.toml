@@ -12,6 +12,7 @@ publish = false
 doctest = false
 
 [dependencies]
+const-oid.workspace = true
 refineid-ber.workspace = true
 
 [lints]

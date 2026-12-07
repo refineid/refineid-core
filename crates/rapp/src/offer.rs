@@ -96,6 +96,7 @@ impl PairingOfferDeadline {
     /// [`PairingOfferError::DeadlineOverflow`] when the deadline arithmetic
     /// overflows.
     pub fn from_offer(offer: &PairingOffer, started_at_ms: u64) -> Result<Self, PairingOfferError> {
+        offer.validate()?;
         let expires_at_ms = started_at_ms
             .checked_add(offer.offer_ttl_ms)
             .ok_or(PairingOfferError::DeadlineOverflow)?;
@@ -903,6 +904,16 @@ mod tests {
     fn monotonic_deadline_rejects_overflow() {
         assert!(
             PairingOfferDeadline::from_offer(&offer(&[TransportProfile::Ble]), u64::MAX).is_err()
+        );
+    }
+
+    #[test]
+    fn monotonic_deadline_revalidates_mutated_offer_ttl() {
+        let mut mutated = offer(&[TransportProfile::Ble]);
+        mutated.offer_ttl_ms = 0;
+        assert_eq!(
+            PairingOfferDeadline::from_offer(&mutated, 10_000),
+            Err(PairingOfferError::InvalidTtl { got: 0 })
         );
     }
 }

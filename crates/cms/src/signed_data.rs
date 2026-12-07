@@ -1396,11 +1396,30 @@ impl CmsHelpers {
         let mut attributes = Vec::new();
         let mut content_type = None;
         let mut message_digest = None;
+        let mut offset: usize = 0;
+        let mut prev_attr_der: Option<&[u8]> = None;
 
         for attr in BerTlvIter::new(attrs_value) {
             let attr = attr?
                 .expect::<Sequence>()
                 .or(Err(CmsError::UnexpectedStructure("attribute not SEQUENCE")))?;
+            let attr_end = offset
+                .checked_add(attr.size())
+                .ok_or(CmsError::UnexpectedStructure("attribute slice overflow"))?;
+            let attr_der = attrs_value
+                .get(offset..attr_end)
+                .ok_or(CmsError::UnexpectedStructure("attribute slice truncated"))?;
+            offset = attr_end;
+            if require_mandatory_signed {
+                if let Some(prev) = prev_attr_der
+                    && attr_der <= prev
+                {
+                    return Err(CmsError::UnexpectedStructure(
+                        "signedAttrs SET OF is not in DER order",
+                    ));
+                }
+                prev_attr_der = Some(attr_der);
+            }
             let mut it = attr.iter_children();
             let oid = it
                 .next()
@@ -2255,8 +2274,8 @@ mod tests {
             &tlv(tag_byte::<OctetString>(), [1_u8]),
         );
 
-        let mut valid = content_type.clone();
-        valid.extend_from_slice(&message_digest);
+        let mut valid = message_digest.clone();
+        valid.extend_from_slice(&content_type);
         CmsHelpers::parse_attributes(&valid, true).expect("mandatory attributes present");
 
         assert!(matches!(
@@ -2266,12 +2285,40 @@ mod tests {
             ))
         ));
 
-        let mut duplicate = valid;
-        duplicate.extend_from_slice(&message_digest);
+        /// A distinct second one-byte stand-in digest so the duplicate
+        /// `messageDigest` attribute still sorts strictly after the first.
+        const SECOND_STANDIN_DIGEST_BYTE: u8 = 2;
+        let other_digest = attribute(
+            known::MESSAGE_DIGEST,
+            &tlv(tag_byte::<OctetString>(), [SECOND_STANDIN_DIGEST_BYTE]),
+        );
+        let mut duplicate = message_digest;
+        duplicate.extend_from_slice(&other_digest);
+        duplicate.extend_from_slice(&content_type);
         assert!(matches!(
             CmsHelpers::parse_attributes(&duplicate, true),
             Err(CmsError::UnexpectedStructure(
                 "duplicate signed messageDigest attribute"
+            ))
+        ));
+    }
+
+    #[test]
+    fn rejects_signed_attributes_out_of_der_order() {
+        let content_type = attribute(
+            known::CONTENT_TYPE,
+            &tlv(tag_byte::<BerOid>(), known::DATA.as_bytes()),
+        );
+        let message_digest = attribute(
+            known::MESSAGE_DIGEST,
+            &tlv(tag_byte::<OctetString>(), [1_u8]),
+        );
+        let mut reversed = content_type;
+        reversed.extend_from_slice(&message_digest);
+        assert!(matches!(
+            CmsHelpers::parse_attributes(&reversed, true),
+            Err(CmsError::UnexpectedStructure(
+                "signedAttrs SET OF is not in DER order"
             ))
         ));
     }

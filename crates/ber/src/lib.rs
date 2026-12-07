@@ -421,10 +421,17 @@ impl<'a> BerTlvAny<'a> {
             let len_bytes = bytes
                 .get(idx..idx.saturating_add(nbytes))
                 .ok_or(BerError::Truncated)?;
+            if len_bytes.first() == Some(&0) {
+                return Err(BerError::UnsupportedLengthForm);
+            }
             idx = idx.saturating_add(nbytes);
-            len_bytes
+            let decoded = len_bytes
                 .iter()
-                .fold(0_usize, |acc, &byte| (acc << u8::BITS) | usize::from(byte))
+                .fold(0_usize, |acc, &byte| (acc << u8::BITS) | usize::from(byte));
+            if decoded < SHORT_FORM_CEILING {
+                return Err(BerError::UnsupportedLengthForm);
+            }
+            decoded
         };
 
         let value_end = idx.checked_add(length).ok_or(BerError::Truncated)?;
@@ -885,6 +892,35 @@ mod tests {
         ];
         assert!(matches!(
             BerTlvAny::parse(&buf),
+            Err(BerError::UnsupportedLengthForm)
+        ));
+    }
+
+    #[test]
+    fn parser_rejects_non_minimal_long_form_lengths() {
+        /// A short length encoded with the one-byte long-form prefix.
+        const ONE_BYTE_LONG_FORM: u8 = super::LONG_FORM_1B;
+        /// A two-byte long-form prefix with a leading zero octet.
+        const TWO_BYTE_LONG_FORM: u8 = super::LONG_FORM_2B;
+        const ONE_BYTE_LEN: u8 = 1;
+        const ZERO_PAD: u8 = 0;
+        const SHORT_CEILING_BYTE: u8 = 0x80;
+
+        let short_in_long_form = [TAG_CONTEXT_0, ONE_BYTE_LONG_FORM, ONE_BYTE_LEN, FILLER];
+        assert!(matches!(
+            BerTlvAny::parse(&short_in_long_form),
+            Err(BerError::UnsupportedLengthForm)
+        ));
+
+        let mut leading_zero = vec![
+            TAG_CONTEXT_0,
+            TWO_BYTE_LONG_FORM,
+            ZERO_PAD,
+            SHORT_CEILING_BYTE,
+        ];
+        leading_zero.resize(leading_zero.len() + usize::from(SHORT_CEILING_BYTE), FILLER);
+        assert!(matches!(
+            BerTlvAny::parse(&leading_zero),
             Err(BerError::UnsupportedLengthForm)
         ));
     }

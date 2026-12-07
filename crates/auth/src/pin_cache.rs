@@ -118,9 +118,17 @@ impl PinSafetyCache {
         self.record_fingerprint(pin.slot(), fingerprint);
     }
 
+    /// Maximum rejected-PIN fingerprints retained per PIN slot before
+    /// oldest-first eviction.
+    const MAX_REJECTED_FINGERPRINTS_PER_SLOT: usize = 64;
+
     fn record_fingerprint(&mut self, slot: PinSlot, fingerprint: RejectedPinFingerprint) {
         if !self.contains_fingerprint(slot, &fingerprint) {
-            self.rejected_mut(slot).push(fingerprint);
+            let rejected = self.rejected_mut(slot);
+            if rejected.len() >= Self::MAX_REJECTED_FINGERPRINTS_PER_SLOT {
+                rejected.remove(0);
+            }
+            rejected.push(fingerprint);
         }
     }
 
@@ -297,5 +305,25 @@ mod tests {
         cache.record_rejected_pin1(&serial(CARD_A_SERIAL), &pin);
         assert_eq!(cache.rejected_count(PinSlot::Pin1), 1);
         assert!(cache.is_rejected_pin1(&serial(CARD_A_SERIAL), &pin));
+    }
+
+    #[test]
+    fn rejected_pin_cache_bounds_growth_with_oldest_first_eviction() {
+        let mut cache = cache();
+        let card = serial(CARD_A_SERIAL);
+        let cap = PinSafetyCache::MAX_REJECTED_FINGERPRINTS_PER_SLOT;
+        let first_pin = pin1_with_digits(b"0000".to_vec());
+        cache.record_rejected_pin1(&card, &first_pin);
+
+        for index in 1..=cap {
+            let digits = format!("{index:04}").into_bytes();
+            let pin = pin1_with_digits(digits);
+            cache.record_rejected_pin1(&card, &pin);
+        }
+
+        assert_eq!(cache.rejected_count(PinSlot::Pin1), cap);
+        assert!(!cache.is_rejected_pin1(&card, &first_pin));
+        let newest = pin1_with_digits(format!("{cap:04}").into_bytes());
+        assert!(cache.is_rejected_pin1(&card, &newest));
     }
 }

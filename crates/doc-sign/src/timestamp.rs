@@ -1940,7 +1940,9 @@ mod tests {
             signed_attributes: Some(kit::attribute_set(&attributes)),
             ..kit::CmsParts::attached(&key, &signer, b"content")
         });
-        attributes.push(kit::signing_certificate_v2(&signer));
+        let other_key = kit::TestKey::derive(kit::TestCurve::P256, b"twice-bound other signer");
+        let other = kit_certificate(&other_key, "Twice Bound Other Signer");
+        attributes.push(kit::signing_certificate_v2(&other));
         let twice = kit::cms(&kit::CmsParts {
             signed_attributes: Some(kit::attribute_set(&attributes)),
             ..kit::CmsParts::attached(&key, &signer, b"content")

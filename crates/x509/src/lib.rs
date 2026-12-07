@@ -51,16 +51,26 @@ const TAG_NULL: u16 = 0x05;
 const TAG_VERSION: u16 = 0xA0;
 
 /// Object identifier `rsaEncryption` (1.2.840.113549.1.1.1), DER value.
-const OID_RSA_ENCRYPTION: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+const OID_RSA_ENCRYPTION_ID: const_oid::ObjectIdentifier =
+    const_oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
+const OID_RSA_ENCRYPTION: &[u8] = OID_RSA_ENCRYPTION_ID.as_bytes();
 /// Object identifier `id-RSASSA-PSS` (1.2.840.113549.1.1.10), DER value.
-const OID_RSASSA_PSS: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A];
+const OID_RSASSA_PSS_ID: const_oid::ObjectIdentifier =
+    const_oid::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
+const OID_RSASSA_PSS: &[u8] = OID_RSASSA_PSS_ID.as_bytes();
 /// Object identifier `id-ecPublicKey` (1.2.840.10045.2.1), DER value.
-const OID_EC_PUBLIC_KEY: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+const OID_EC_PUBLIC_KEY_ID: const_oid::ObjectIdentifier =
+    const_oid::ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+const OID_EC_PUBLIC_KEY: &[u8] = OID_EC_PUBLIC_KEY_ID.as_bytes();
 /// Object identifier `secp384r1` (1.3.132.0.34), DER value.
-const OID_SECP384R1: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x22];
+const OID_SECP384R1_ID: const_oid::ObjectIdentifier =
+    const_oid::ObjectIdentifier::new_unwrap("1.3.132.0.34");
+const OID_SECP384R1: &[u8] = OID_SECP384R1_ID.as_bytes();
 /// Object identifier `prime256v1` / `secp256r1` (1.2.840.10045.3.1.7),
 /// DER value.
-const OID_PRIME256V1: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+const OID_PRIME256V1_ID: const_oid::ObjectIdentifier =
+    const_oid::ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+const OID_PRIME256V1: &[u8] = OID_PRIME256V1_ID.as_bytes();
 
 /// SubjectPublicKeyInfo index among the TBSCertificate fields when the
 /// explicit version is present: version, serial, signature, issuer,

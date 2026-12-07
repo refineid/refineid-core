@@ -14,7 +14,7 @@ other defect; it does not hold a merge on its own.
 | fuzz | cargo-fuzz (libFuzzer) | `fuzz/` targets, one per border constructor | arbitrary bytes never make a constructor panic; round trips hold |
 | kani | Kani bounded model checker | `#[cfg(kani)]` harnesses beside each border constructor | the same claims as fuzzing, proved for every input up to a named bound |
 | proverif | ProVerif | `doc/protocols/models/*.pv` | RAPP secrecy and authentication properties, each tied to the STPA record |
-| tamarin | Tamarin | `doc/protocols/models/*.spthy` | the same properties under a second prover |
+| tamarin | Tamarin | `doc/protocols/models/*.spthy` | the lemmas its models record as verified, under a second prover; the models' README records the rest as open and the derivation check the lane disables |
 | flux | Flux refinement types | `#[cfg_attr(flux, flux::...)]` signatures on border types | the predicate a refinement type carries is enforced by its constructor |
 
 The lane runner, its budgets and the dashboard live in the release

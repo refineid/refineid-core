@@ -36,6 +36,7 @@ use crypto_bigint::{
 use sha2::{Digest as _, Sha256, Sha384, Sha512};
 
 use crate::container::{RsaPkcs1Sha256, RsaPkcs1Sha384, RsaPkcs1Sha512, RsaPssSha256, Signature};
+use refineid_digest::{HashAlg, SHA1_LEN, SHA384_LEN, SHA512_LEN};
 
 /// Leading-zero byte in a big-endian integer magnitude
 /// representation. A zero byte in this position has no
@@ -534,44 +535,7 @@ fn verify_pkcs1v15(
     digest: &[u8],
     signature: &[u8],
 ) -> Result<(), RsaVerifyError> {
-    let k = key.modulus.byte_len();
-    if signature.len() != k {
-        return Err(RsaVerifyError::SignatureOutOfRange);
-    }
-    // bits_precision = k bytes * BITS_PER_BYTE, rounded up to
-    // BOXED_UINT_LIMB_BITS so the modulus and signature fit
-    // a whole number of u64 limbs.
-    let bits_precision = u32::try_from(k)
-        .map_err(|_e| RsaVerifyError::BadModulus)?
-        .checked_mul(BITS_PER_BYTE)
-        .ok_or(RsaVerifyError::BadModulus)?
-        .next_multiple_of(BOXED_UINT_LIMB_BITS);
-
-    let modulus = BoxedUint::from_be_slice(key.modulus.as_bytes(), bits_precision)
-        .map_err(|_e| RsaVerifyError::BadModulus)?;
-    let exponent = BoxedUint::from_be_slice_vartime(key.exponent.as_bytes());
-    let signature_uint = BoxedUint::from_be_slice(signature, bits_precision)
-        .map_err(|_e| RsaVerifyError::SignatureOutOfRange)?;
-    if signature_uint >= modulus {
-        return Err(RsaVerifyError::SignatureOutOfRange);
-    }
-
-    let odd_modulus: Odd<BoxedUint> =
-        Option::from(Odd::new(modulus)).ok_or(RsaVerifyError::BadModulus)?;
-    let params = BoxedMontyParams::new(odd_modulus);
-    let sig_form = BoxedMontyForm::new(signature_uint, &params);
-    let m_form = sig_form.pow(&exponent);
-    let m = m_form.retrieve();
-    let em_box = m.to_be_bytes();
-    let em: &[u8] = if let Some(extra) = em_box.len().checked_sub(k).filter(|n| *n > 0) {
-        let prefix = em_box.get(..extra).ok_or(RsaVerifyError::BadPadding)?;
-        if prefix.iter().any(|&b| b != 0) {
-            return Err(RsaVerifyError::BadPadding);
-        }
-        em_box.get(extra..).ok_or(RsaVerifyError::BadPadding)?
-    } else {
-        &em_box
-    };
+    let em = key.raw_recover(signature)?;
 
     // PKCS#1 v1.5 EMSA shape (RFC 8017 sec. 9.2): the leading
     // zero byte, the block-type byte, a padding string PS of at
@@ -619,36 +583,38 @@ fn verify_pkcs1v15(
     Ok(())
 }
 
-/// Recovered message from an ISO/IEC 9796-2 DS1 verification.
-#[derive(Debug, Clone)]
+/// Length in bytes of the leading byte of an ISO/IEC 9796-2 DS1 message.
+const ISO9796_DS1_LEADING_LEN: usize = 1;
+/// Leading byte of an ISO/IEC 9796-2 DS1 recoverable message.
+const ISO9796_DS1_LEADING_BYTE: u8 = 0x6A;
+/// Length in bytes of the implicit SHA-1 trailer in ISO/IEC 9796-2 DS1.
+const ISO9796_DS1_IMPLICIT_TRAILER_LEN: usize = 1;
+/// Implicit single-byte trailer for SHA-1 in ISO/IEC 9796-2 DS1.
+const ISO9796_DS1_TRAILER_IMPLICIT_SHA1: u8 = 0xBC;
+/// Explicit two-byte trailer terminator in ISO/IEC 9796-2 DS1.
+const ISO9796_DS1_TRAILER_EXPLICIT_END: u8 = 0xCC;
+/// Length of an explicit two-byte ISO/IEC 9796-2 DS1 trailer (`HFI || CC`).
+const ISO9796_DS1_EXPLICIT_TRAILER_LEN: usize = 2;
+/// ISO/IEC 10118-3 hash-function identifier for SHA-256.
+const ISO10118_HFI_SHA256: u8 = 0x34;
+/// ISO/IEC 10118-3 hash-function identifier for SHA-384.
+const ISO10118_HFI_SHA384: u8 = 0x36;
+/// ISO/IEC 10118-3 hash-function identifier for SHA-512.
+const ISO10118_HFI_SHA512: u8 = 0x35;
+/// Minimum length of a recovered ISO/IEC 9796-2 DS1 message: leading byte,
+/// shortest supported digest (SHA-1), and single-byte implicit trailer.
+const ISO9796_DS1_MIN_RECOVERED_LEN: usize =
+    ISO9796_DS1_LEADING_LEN + SHA1_LEN + ISO9796_DS1_IMPLICIT_TRAILER_LEN;
+
+/// Recovered message from an ISO/IEC 9796-2 Digital Signature Scheme 1
+/// verification (used by ICAO 9303-11 Active Authentication).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Iso9796Ds1Recovered {
-    /// The chip's random padding bytes (`M1` in the spec). Not
-    /// usually meaningful to the caller, but exposed for
-    /// inspection.
+    /// Random recoverable message padding (`M1`) emitted by the chip.
     pub m1: Vec<u8>,
-    /// Hash algorithm the chip used, derived from the trailer.
+    /// Hash algorithm decoded from the ISO/IEC 9796-2 trailer.
     pub hash: HashAlg,
 }
-
-/// Hash algorithm used in the ISO/IEC 9796-2 trailer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HashAlg {
-    /// SHA-1 (two-byte trailer: hash code 51 decimal, then the
-    /// trailer terminator 204 decimal). Used by older eMRTD
-    /// Active Authentication chips per ICAO 9303-11 §6.1.
-    Sha1,
-    /// SHA-256 (two-byte trailer: hash code 52 decimal, then the
-    /// trailer terminator 204 decimal).
-    Sha256,
-    /// SHA-384 (two-byte trailer: hash code 54 decimal, then the
-    /// trailer terminator 204 decimal).
-    Sha384,
-    /// SHA-512 (two-byte trailer: hash code 53 decimal, then the
-    /// trailer terminator 204 decimal).
-    Sha512,
-}
-
-impl HashAlg {}
 
 impl RsaPublicKey {
     /// Verify a PKCS#1 v1.5 signature over `SHA-256(message)`
@@ -684,6 +650,109 @@ impl RsaPublicKey {
         signature: &Signature<RsaPkcs1Sha256>,
     ) -> Result<(), RsaVerifyError> {
         verify_pkcs1v15(self, SHA256_DIGEST_INFO, digest, signature.as_bytes())
+    }
+
+    /// Verify PKCS#1 v1.5 against an already-computed SHA-384 digest.
+    ///
+    /// # Errors
+    /// Returns [`RsaVerifyError`] when the signature has invalid padding,
+    /// length, or an embedded digest that does not match.
+    pub fn verify_pkcs1v15_sha384_digest(
+        &self,
+        digest: &[u8; SHA384_LEN],
+        signature: &Signature<RsaPkcs1Sha384>,
+    ) -> Result<(), RsaVerifyError> {
+        verify_pkcs1v15(self, SHA384_DIGEST_INFO, digest, signature.as_bytes())
+    }
+
+    /// Verify PKCS#1 v1.5 against an already-computed SHA-512 digest.
+    ///
+    /// # Errors
+    /// Returns [`RsaVerifyError`] when the signature has invalid padding,
+    /// length, or an embedded digest that does not match.
+    pub fn verify_pkcs1v15_sha512_digest(
+        &self,
+        digest: &[u8; SHA512_LEN],
+        signature: &Signature<RsaPkcs1Sha512>,
+    ) -> Result<(), RsaVerifyError> {
+        verify_pkcs1v15(self, SHA512_DIGEST_INFO, digest, signature.as_bytes())
+    }
+
+    /// Verify an ISO/IEC 9796-2 Digital Signature Scheme 1 signature with
+    /// message recovery (ICAO 9303-11 Active Authentication).
+    ///
+    /// # Errors
+    /// [`RsaVerifyError::BadPadding`] for structural or trailer mismatches,
+    /// [`RsaVerifyError::BadDigest`] when the embedded hash disagrees with
+    /// `H(M1 || challenge_m2)`, or [`RsaVerifyError::BadModulus`] /
+    /// [`RsaVerifyError::SignatureOutOfRange`] on RSA recovery failure.
+    pub fn verify_iso9796_2_ds1(
+        &self,
+        challenge_m2: &[u8],
+        signature: &[u8],
+    ) -> Result<Iso9796Ds1Recovered, RsaVerifyError> {
+        let recovered = self.raw_recover(signature)?;
+        let k = recovered.len();
+        if k < ISO9796_DS1_MIN_RECOVERED_LEN
+            || recovered.first().copied() != Some(ISO9796_DS1_LEADING_BYTE)
+        {
+            return Err(RsaVerifyError::BadPadding);
+        }
+        let last_idx = k
+            .checked_sub(ISO9796_DS1_IMPLICIT_TRAILER_LEN)
+            .ok_or(RsaVerifyError::BadPadding)?;
+        let last = recovered
+            .get(last_idx)
+            .copied()
+            .ok_or(RsaVerifyError::BadPadding)?;
+        let (hash, trailer_len) = match last {
+            ISO9796_DS1_TRAILER_IMPLICIT_SHA1 => (HashAlg::Sha1, ISO9796_DS1_IMPLICIT_TRAILER_LEN),
+            ISO9796_DS1_TRAILER_EXPLICIT_END => {
+                let hfi_idx = k
+                    .checked_sub(ISO9796_DS1_EXPLICIT_TRAILER_LEN)
+                    .ok_or(RsaVerifyError::BadPadding)?;
+                let hfi = recovered
+                    .get(hfi_idx)
+                    .copied()
+                    .ok_or(RsaVerifyError::BadPadding)?;
+                let alg = match hfi {
+                    ISO10118_HFI_SHA256 => HashAlg::Sha256,
+                    ISO10118_HFI_SHA384 => HashAlg::Sha384,
+                    ISO10118_HFI_SHA512 => HashAlg::Sha512,
+                    _ => return Err(RsaVerifyError::BadPadding),
+                };
+                (alg, ISO9796_DS1_EXPLICIT_TRAILER_LEN)
+            }
+            _ => return Err(RsaVerifyError::BadPadding),
+        };
+        let digest_len = hash.digest_len();
+        let footer = digest_len
+            .checked_add(trailer_len)
+            .and_then(|n| n.checked_add(ISO9796_DS1_LEADING_LEN))
+            .ok_or(RsaVerifyError::BadPadding)?;
+        if k < footer {
+            return Err(RsaVerifyError::BadPadding);
+        }
+        let hash_end = k
+            .checked_sub(trailer_len)
+            .ok_or(RsaVerifyError::BadPadding)?;
+        let m1_end = hash_end
+            .checked_sub(digest_len)
+            .ok_or(RsaVerifyError::BadPadding)?;
+        let m1 = recovered
+            .get(ISO9796_DS1_LEADING_LEN..m1_end)
+            .ok_or(RsaVerifyError::BadPadding)?
+            .to_vec();
+        let embedded_hash = recovered
+            .get(m1_end..hash_end)
+            .ok_or(RsaVerifyError::BadPadding)?;
+        let mut message = Vec::with_capacity(m1.len().saturating_add(challenge_m2.len()));
+        message.extend_from_slice(&m1);
+        message.extend_from_slice(challenge_m2);
+        if hash.digest(&message) != embedded_hash {
+            return Err(RsaVerifyError::BadDigest);
+        }
+        Ok(Iso9796Ds1Recovered { m1, hash })
     }
 
     /// Verify a PKCS#1 v1.5 signature over `SHA-384(message)`.
@@ -769,10 +838,10 @@ impl RsaPublicKey {
         verify_pss_encoded_sha256(encoded, encoded_bits, digest)
     }
 
-    /// RSA-recover the encoded message `F = s^e mod n` and
+    /// RSA-recover the encoded message `EM = s^e mod n` and
     /// return it as exactly `k` big-endian bytes (where `k` is
     /// the modulus byte size). Shared between the PKCS#1 v1.5
-    /// path and the ISO/IEC 9796-2 DS1 path.
+    /// and RSA-PSS verification paths.
     fn raw_recover(&self, signature: &[u8]) -> Result<Vec<u8>, RsaVerifyError> {
         let key = self;
         let k = key.modulus.byte_len();
@@ -926,6 +995,42 @@ fn mgf1_sha256(seed: &[u8], output_len: usize) -> Result<Vec<u8>, RsaVerifyError
     Ok(mask)
 }
 
+/// Encode `message` and `salt` into an `encoded_bits`-wide EMSA-PSS
+/// message block with SHA-256 and MGF1-SHA-256 (RFC 8017 sec. 9.1.1).
+#[cfg(any(test, feature = "testkit"))]
+fn emsa_pss_sha256_encode(message: &[u8], salt: &[u8], encoded_bits: usize) -> Vec<u8> {
+    let encoded_len = encoded_bits.div_ceil(BITS_PER_BYTE_USIZE);
+    let mut hasher = Sha256::new();
+    hasher.update([0_u8; PSS_ZERO_PREFIX_BYTES]);
+    hasher.update(Sha256::digest(message));
+    hasher.update(salt);
+    let hash = hasher.finalize();
+    let db_len = encoded_len
+        .checked_sub(SHA256_OUTPUT_BYTES + 1)
+        .expect("test encoded_bits holds SHA-256 hash and trailer");
+    let padding_len = db_len
+        .checked_sub(salt.len() + 1)
+        .expect("test encoded_bits holds salt and separator");
+    let mut db = vec![0_u8; padding_len];
+    db.push(PSS_DB_SEPARATOR);
+    db.extend_from_slice(salt);
+    let mask = mgf1_sha256(&hash, db_len).expect("the mask length is in range");
+    let mut encoded: Vec<u8> = db
+        .iter()
+        .zip(mask)
+        .map(|(byte, mask)| byte ^ mask)
+        .collect();
+    let unused_bits = encoded_len * BITS_PER_BYTE_USIZE - encoded_bits;
+    if let Some(first) = encoded.first_mut()
+        && unused_bits != 0
+    {
+        *first &= FULL_BYTE_MASK >> unused_bits;
+    }
+    encoded.extend_from_slice(&hash);
+    encoded.push(PSS_TRAILER_FIELD);
+    encoded
+}
+
 /// RSA signing with a published test key, for fixtures only.
 ///
 /// Compiled for this crate's tests and behind the `testkit` feature.
@@ -934,18 +1039,19 @@ fn mgf1_sha256(seed: &[u8], output_len: usize) -> Result<Vec<u8>, RsaVerifyError
 #[cfg(any(test, feature = "testkit"))]
 pub(crate) mod signing {
     use super::{
-        BITS_PER_BYTE, BITS_PER_BYTE_USIZE, BOXED_UINT_LIMB_BITS, EMSA_PKCS1_V15_BLOCK_TYPE,
+        BITS_PER_BYTE, BOXED_UINT_LIMB_BITS, EMSA_PKCS1_V15_BLOCK_TYPE,
         EMSA_PKCS1_V15_LEADING_BYTE, EMSA_PKCS1_V15_PS_FILL, EMSA_PKCS1_V15_PS_OFFSET,
-        EMSA_PKCS1_V15_SEPARATOR, FULL_BYTE_MASK, PSS_DB_SEPARATOR, PSS_TRAILER_FIELD,
-        PSS_ZERO_PREFIX_BYTES, RsaModulus, RsaPublicExponent, SHA256_DIGEST_INFO,
-        SHA256_OUTPUT_BYTES, SHA384_DIGEST_INFO, SHA512_DIGEST_INFO, mgf1_sha256,
+        EMSA_PKCS1_V15_SEPARATOR, HashAlg, ISO9796_DS1_EXPLICIT_TRAILER_LEN,
+        ISO9796_DS1_IMPLICIT_TRAILER_LEN, ISO9796_DS1_LEADING_BYTE, ISO9796_DS1_LEADING_LEN,
+        ISO9796_DS1_TRAILER_EXPLICIT_END, ISO9796_DS1_TRAILER_IMPLICIT_SHA1, ISO10118_HFI_SHA256,
+        ISO10118_HFI_SHA384, ISO10118_HFI_SHA512, RsaModulus, RsaPublicExponent,
+        SHA256_DIGEST_INFO, SHA384_DIGEST_INFO, SHA512_DIGEST_INFO, emsa_pss_sha256_encode,
     };
     use crate::signed_data::HashAlgorithm;
     use crypto_bigint::{
         BoxedUint, Odd,
         modular::{BoxedMontyForm, BoxedMontyParams},
     };
-    use sha2::{Digest as _, Sha256};
 
     /// An RSA private key: the public modulus and exponent and the
     /// private exponent `d`.
@@ -1063,29 +1169,46 @@ pub(crate) mod signing {
         /// 8017 sec.8.1.1, EMSA-PSS sec.9.1.1).
         pub(crate) fn sign_pss_sha256(&self, message: &[u8], salt: &[u8]) -> Vec<u8> {
             let encoded_bits = self.modulus.bit_length().saturating_sub(1);
-            let encoded_len = encoded_bits.div_ceil(BITS_PER_BYTE_USIZE);
-            let mut hasher = Sha256::new();
-            hasher.update([0_u8; PSS_ZERO_PREFIX_BYTES]);
-            hasher.update(Sha256::digest(message));
-            hasher.update(salt);
-            let hash = hasher.finalize();
-            let db_len = encoded_len - SHA256_OUTPUT_BYTES - 1;
-            let mut db = vec![0_u8; db_len - salt.len() - 1];
-            db.push(PSS_DB_SEPARATOR);
-            db.extend_from_slice(salt);
-            let mask = mgf1_sha256(&hash, db_len).expect("the mask length is in range");
-            let mut encoded: Vec<u8> = db
-                .iter()
-                .zip(mask)
-                .map(|(byte, mask)| byte ^ mask)
-                .collect();
-            let unused_bits = encoded_len * BITS_PER_BYTE_USIZE - encoded_bits;
-            if let Some(first) = encoded.first_mut() {
-                *first &= FULL_BYTE_MASK >> unused_bits;
-            }
-            encoded.extend_from_slice(&hash);
-            encoded.push(PSS_TRAILER_FIELD);
+            let encoded = emsa_pss_sha256_encode(message, salt, encoded_bits);
             self.private_operation(&encoded)
+        }
+
+        /// An ISO/IEC 9796-2 DS1 signature over `challenge_m2` under `hash`
+        /// using deterministic `M1` bytes, or `None` if the modulus cannot
+        /// hold the DS1 frame.
+        pub(crate) fn sign_iso9796_2_ds1(
+            &self,
+            hash: HashAlg,
+            challenge_m2: &[u8],
+        ) -> Option<Vec<u8>> {
+            let trailer: &[u8] = match hash {
+                HashAlg::Sha1 => &ISO9796_DS1_TRAILER_SHA1,
+                HashAlg::Sha256 => &ISO9796_DS1_TRAILER_SHA256,
+                HashAlg::Sha384 => &ISO9796_DS1_TRAILER_SHA384,
+                HashAlg::Sha512 => &ISO9796_DS1_TRAILER_SHA512,
+            };
+            let width = self.modulus.byte_len();
+            let frame_overhead = ISO9796_DS1_LEADING_LEN
+                .checked_add(hash.digest_len())?
+                .checked_add(trailer.len())?;
+            let m1_len = width.checked_sub(frame_overhead)?;
+            let m1 = vec![ISO9796_DS1_TEST_M1_FILL; m1_len];
+            let mut message = Vec::with_capacity(m1.len().saturating_add(challenge_m2.len()));
+            message.extend_from_slice(&m1);
+            message.extend_from_slice(challenge_m2);
+            let digest = hash.digest(&message);
+            let mut encoded = Vec::with_capacity(width);
+            encoded.push(ISO9796_DS1_LEADING_BYTE);
+            encoded.extend_from_slice(&m1);
+            encoded.extend_from_slice(&digest);
+            encoded.extend_from_slice(trailer);
+            Some(self.private_operation(&encoded))
+        }
+
+        /// Sign a raw modulus-width encoded block for negative unit tests.
+        #[cfg(test)]
+        pub(crate) fn sign_raw_encoded(&self, encoded: &[u8]) -> Vec<u8> {
+            self.private_operation(encoded)
         }
     }
 
@@ -1093,70 +1216,42 @@ pub(crate) mod signing {
     /// `DigestInfo`: the leading zero, the block type and the
     /// separator.
     const EMSA_FRAME_BYTES: usize = EMSA_PKCS1_V15_PS_OFFSET + 1;
-}
 
-/// A platform hash-algorithm name not supported by [`HashAlg`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnsupportedHashAlgorithmName;
+    /// Deterministic fill byte for the `M1` recoverable section in
+    /// test ISO/IEC 9796-2 DS1 signatures.
+    const ISO9796_DS1_TEST_M1_FILL: u8 = 0xA5;
 
-impl core::fmt::Display for UnsupportedHashAlgorithmName {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("unsupported hash algorithm name")
-    }
-}
-
-impl core::error::Error for UnsupportedHashAlgorithmName {}
-
-impl TryFrom<&str> for HashAlg {
-    type Error = UnsupportedHashAlgorithmName;
-
-    fn try_from(name: &str) -> Result<Self, Self::Error> {
-        match name {
-            "SHA1" => Ok(Self::Sha1),
-            "SHA256" => Ok(Self::Sha256),
-            "SHA384" => Ok(Self::Sha384),
-            "SHA512" => Ok(Self::Sha512),
-            _ => Err(UnsupportedHashAlgorithmName),
-        }
-    }
+    /// Implicit single-byte trailer for SHA-1.
+    const ISO9796_DS1_TRAILER_SHA1: [u8; ISO9796_DS1_IMPLICIT_TRAILER_LEN] =
+        [ISO9796_DS1_TRAILER_IMPLICIT_SHA1];
+    /// Explicit two-byte trailer for SHA-256.
+    const ISO9796_DS1_TRAILER_SHA256: [u8; ISO9796_DS1_EXPLICIT_TRAILER_LEN] =
+        [ISO10118_HFI_SHA256, ISO9796_DS1_TRAILER_EXPLICIT_END];
+    /// Explicit two-byte trailer for SHA-384.
+    const ISO9796_DS1_TRAILER_SHA384: [u8; ISO9796_DS1_EXPLICIT_TRAILER_LEN] =
+        [ISO10118_HFI_SHA384, ISO9796_DS1_TRAILER_EXPLICIT_END];
+    /// Explicit two-byte trailer for SHA-512.
+    const ISO9796_DS1_TRAILER_SHA512: [u8; ISO9796_DS1_EXPLICIT_TRAILER_LEN] =
+        [ISO10118_HFI_SHA512, ISO9796_DS1_TRAILER_EXPLICIT_END];
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        BITS_PER_BYTE_USIZE, FULL_BYTE_MASK, LEADING_ZERO_BYTE, PSS_DB_SEPARATOR,
-        PSS_TRAILER_FIELD, PSS_ZERO_PREFIX_BYTES, RsaModulus, RsaModulusError, RsaPublicExponent,
-        RsaPublicExponentError, RsaPublicKey, RsaVerifyError, SHA256_OUTPUT_BYTES, mgf1_sha256,
+        BITS_PER_BYTE_USIZE, HashAlg, ISO9796_DS1_EXPLICIT_TRAILER_LEN,
+        ISO9796_DS1_IMPLICIT_TRAILER_LEN, ISO9796_DS1_LEADING_BYTE, ISO9796_DS1_LEADING_LEN,
+        ISO9796_DS1_TRAILER_EXPLICIT_END, LEADING_ZERO_BYTE, RsaModulus, RsaModulusError,
+        RsaPublicExponent, RsaPublicExponentError, RsaPublicKey, RsaVerifyError,
+        SHA256_OUTPUT_BYTES, SHA384_LEN, SHA512_LEN, emsa_pss_sha256_encode,
         verify_pss_encoded_sha256,
     };
-    use sha2::{Digest as _, Sha256};
-
-    /// A self-signed PKCS#1 v1.5 SHA-256 test vector built
-    /// offline with openssl + RSA-2048 (`refineid-cms` does
-    /// not generate keys; the vector is committed). Modulus,
-    /// exponent, message, and signature were generated with:
-    ///
-    /// ```sh
-    /// openssl genrsa 2048 > test.pem
-    /// echo -n "refineid rsa test message" > msg
-    /// openssl dgst -sha256 -sign test.pem -out sig msg
-    /// ```
-    ///
-    /// Then `openssl rsa -in test.pem -text -noout` gave the
-    /// modulus + e and we hex-encoded everything below.
-    const MODULUS_HEX: &str = "\
-b7d59d9d2f0a9c4be0b7d1a40d6b14edbe9af8a8b34c0aaa4b32fdf5ee03cbc8\
-da14a51b30bfedaa6cd28a9be84a51e927e7ce5d4ad7a4c0d92cd1bb16d96b59\
-1ae8866ac2cb87ea61d44b53d8a0d091e923eaf6f9b89fb01a3ec3c5d9097f8e\
-7e2a86464cad6c6f5e7ad77d8ace84b62c3f8e1a91be9f08e2823e7c0c08538a\
-f51c1f63b5fb9b8a7dba3f4c0d22b4d54da43c87dc6a6ba1c2d3d8e2c1d9237b\
-e7c1d3c8d5717a85f5e1d4cd3e8e95443ea76eeb220e2cc41cd57bd6e02bd9a8\
-21e2c3a9aa6ba9c5a830d50c5cbc12bcffe70cdde04eba6f8b7d013ad77d8ee0\
-2cb7fb4dabe1c1d7f6a64fbf17f0e1b81a7d8c1a82b3a14e6a07a0fd23e4d33d";
-    // Above is a placeholder -- this test_module is intentionally
-    // bare. The integration validation happens through the
-    // higher-level `x509::verify_certificate` test path that
-    // uses DVV's real CA chain.
+    use crate::container::{
+        RsaPkcs1Sha256, RsaPkcs1Sha384, RsaPkcs1Sha512, RsaPssSha256, Signature,
+    };
+    use crate::signed_data::HashAlgorithm;
+    use crate::testkit::TestKey;
+    use crate::x509::extract_rsa_public_key;
+    use sha2::{Digest as _, Sha256, Sha384, Sha512};
 
     /// Bytes-per-modulus for RSA-2048 (modulus byte length k =
     /// `modulus_bits` / 8). Reused across fixture builders below.
@@ -1340,50 +1435,6 @@ e7c1d3c8d5717a85f5e1d4cd3e8e95443ea76eeb220e2cc41cd57bd6e02bd9a8\
         assert_eq!(e.as_bytes(), be.get(leading_zeros..).unwrap_or(&[]));
     }
 
-    /// The bigger story for "does verification work end-to-end"
-    /// is in `x509::verify_certificate`, where we feed the DVV G3
-    /// root + the AIA-fetched G4R intermediate as a known-good
-    /// chain. Test vectors there are pulled live, not committed
-    /// to this file.
-    #[test]
-    fn placeholder_signpost() {
-        // Reference to the MODULUS_HEX so dead-code lint stays quiet.
-        assert!(!MODULUS_HEX.is_empty());
-    }
-
-    fn pss_encoding(message: &[u8], salt: &[u8], encoded_bits: usize) -> Vec<u8> {
-        let encoded_len = encoded_bits.div_ceil(BITS_PER_BYTE_USIZE);
-        let database_len = encoded_len
-            .saturating_sub(SHA256_OUTPUT_BYTES)
-            .saturating_sub(1);
-        let padding_len = database_len.saturating_sub(salt.len()).saturating_sub(1);
-        let message_digest = Sha256::digest(message);
-        let mut hash_input = vec![0; PSS_ZERO_PREFIX_BYTES];
-        hash_input.extend_from_slice(&message_digest);
-        hash_input.extend_from_slice(salt);
-        let hash = Sha256::digest(&hash_input);
-        let mut database = vec![0; padding_len];
-        database.push(PSS_DB_SEPARATOR);
-        database.extend_from_slice(salt);
-        let mask = mgf1_sha256(&hash, database_len);
-        assert!(mask.is_ok(), "bounded PSS test mask must fit");
-        let mask = mask.unwrap_or_default();
-        for (database_byte, mask_byte) in database.iter_mut().zip(mask) {
-            *database_byte ^= mask_byte;
-        }
-        let unused_bits = encoded_len
-            .saturating_mul(BITS_PER_BYTE_USIZE)
-            .saturating_sub(encoded_bits);
-        if let Some(first) = database.first_mut()
-            && unused_bits != 0
-        {
-            *first &= FULL_BYTE_MASK >> unused_bits;
-        }
-        database.extend_from_slice(&hash);
-        database.push(PSS_TRAILER_FIELD);
-        database
-    }
-
     #[test]
     fn fixed_sha256_pss_encoding_verifies_and_detects_tampering() {
         const ENCODED_BITS: usize = 1023;
@@ -1391,7 +1442,7 @@ e7c1d3c8d5717a85f5e1d4cd3e8e95443ea76eeb220e2cc41cd57bd6e02bd9a8\
         getrandom::fill(&mut salt).expect("random salt for PSS test");
         let message = b"trusted-list signed info";
         let digest = Sha256::digest(message);
-        let encoded = pss_encoding(message, &salt, ENCODED_BITS);
+        let encoded = emsa_pss_sha256_encode(message, &salt, ENCODED_BITS);
         assert_eq!(
             verify_pss_encoded_sha256(&encoded, ENCODED_BITS, &digest),
             Ok(())
@@ -1415,11 +1466,200 @@ e7c1d3c8d5717a85f5e1d4cd3e8e95443ea76eeb220e2cc41cd57bd6e02bd9a8\
         const WRONG_SALT_FILL_BYTE: u8 = 7;
         let message = b"trusted-list signed info";
         let digest = Sha256::digest(message);
-        let encoded = pss_encoding(
+        let encoded = emsa_pss_sha256_encode(
             message,
             &[WRONG_SALT_FILL_BYTE; WRONG_SALT_BYTES],
             ENCODED_BITS,
         );
         assert!(verify_pss_encoded_sha256(&encoded, ENCODED_BITS, &digest).is_err());
+    }
+
+    #[test]
+    fn pkcs1v15_and_pss_round_trip_and_reject_tampering() {
+        const MESSAGE: &[u8] = b"refineid rsa verification round-trip";
+        const TAMPERED_MESSAGE: &[u8] = b"refineid rsa verification tampered";
+        // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test RSA-PSS salt fixture.
+        const SALT_FILL_BYTE: u8 = 0x5A;
+
+        let signing_key = TestKey::rsa_2048();
+        let public_key =
+            extract_rsa_public_key(&signing_key.spki()).expect("RFC 9500 RSA SPKI parses");
+
+        let sig_256 =
+            Signature::<RsaPkcs1Sha256>::new(signing_key.sign_with(HashAlgorithm::Sha256, MESSAGE));
+        assert_eq!(public_key.verify_pkcs1v15_sha256(MESSAGE, &sig_256), Ok(()));
+        assert_err_eq(
+            public_key.verify_pkcs1v15_sha256(TAMPERED_MESSAGE, &sig_256),
+            &RsaVerifyError::BadDigest,
+        );
+
+        let sig_384 =
+            Signature::<RsaPkcs1Sha384>::new(signing_key.sign_with(HashAlgorithm::Sha384, MESSAGE));
+        assert_eq!(public_key.verify_pkcs1v15_sha384(MESSAGE, &sig_384), Ok(()));
+
+        let sig_512 =
+            Signature::<RsaPkcs1Sha512>::new(signing_key.sign_with(HashAlgorithm::Sha512, MESSAGE));
+        assert_eq!(public_key.verify_pkcs1v15_sha512(MESSAGE, &sig_512), Ok(()));
+
+        let salt = [SALT_FILL_BYTE; SHA256_OUTPUT_BYTES];
+        let sig_pss = Signature::<RsaPssSha256>::new(
+            signing_key
+                .sign_pss_sha256(MESSAGE, &salt)
+                .expect("RSA signing key produces PSS signature"),
+        );
+        assert_eq!(public_key.verify_pss_sha256(MESSAGE, &sig_pss), Ok(()));
+        assert_err_eq(
+            public_key.verify_pss_sha256(TAMPERED_MESSAGE, &sig_pss),
+            &RsaVerifyError::BadDigest,
+        );
+
+        let modulus_sig = Signature::<RsaPkcs1Sha256>::new(public_key.modulus.as_bytes().to_vec());
+        assert_err_eq(
+            public_key.verify_pkcs1v15_sha256(MESSAGE, &modulus_sig),
+            &RsaVerifyError::SignatureOutOfRange,
+        );
+    }
+
+    #[test]
+    fn pkcs1v15_digest_variants_verify_and_reject_tampering() {
+        const MESSAGE: &[u8] = b"refineid prehashed pkcs1v15 digest test";
+        /// Single-bit XOR mask used to tamper with a digest byte.
+        const BIT_FLIP_MASK: u8 = 0x01;
+
+        let signing_key = TestKey::rsa_2048();
+        let public_key =
+            extract_rsa_public_key(&signing_key.spki()).expect("RFC 9500 RSA SPKI parses");
+
+        let digest_384: [u8; SHA384_LEN] = Sha384::digest(MESSAGE).into();
+        let sig_384 =
+            Signature::<RsaPkcs1Sha384>::new(signing_key.sign_with(HashAlgorithm::Sha384, MESSAGE));
+        assert_eq!(
+            public_key.verify_pkcs1v15_sha384_digest(&digest_384, &sig_384),
+            Ok(())
+        );
+        let mut bad_384 = digest_384;
+        if let Some(first) = bad_384.first_mut() {
+            *first ^= BIT_FLIP_MASK;
+        }
+        assert_err_eq(
+            public_key.verify_pkcs1v15_sha384_digest(&bad_384, &sig_384),
+            &RsaVerifyError::BadDigest,
+        );
+
+        let digest_512: [u8; SHA512_LEN] = Sha512::digest(MESSAGE).into();
+        let sig_512 =
+            Signature::<RsaPkcs1Sha512>::new(signing_key.sign_with(HashAlgorithm::Sha512, MESSAGE));
+        assert_eq!(
+            public_key.verify_pkcs1v15_sha512_digest(&digest_512, &sig_512),
+            Ok(())
+        );
+        let mut bad_512 = digest_512;
+        if let Some(first) = bad_512.first_mut() {
+            *first ^= BIT_FLIP_MASK;
+        }
+        assert_err_eq(
+            public_key.verify_pkcs1v15_sha512_digest(&bad_512, &sig_512),
+            &RsaVerifyError::BadDigest,
+        );
+    }
+
+    #[test]
+    fn iso9796_2_ds1_verifies_all_hashes_and_rejects_malformed_inputs() {
+        const CHALLENGE: &[u8] = b"AA-RND8!";
+        const WRONG_CHALLENGE: &[u8] = b"AA-RND8?";
+        /// Unknown single-byte trailer that matches neither implicit nor explicit endings.
+        const BAD_TRAILER_BYTE: u8 = 0xDD;
+        /// Unknown ISO/IEC 10118 hash-function identifier paired with the explicit end byte.
+        const UNKNOWN_HFI_BYTE: u8 = 0x39;
+        /// Arbitrary fill byte for synthetic negative encoded blocks.
+        const NEGATIVE_BLOCK_FILL: u8 = 0x11;
+        /// Number of supported ISO/IEC 9796-2 DS1 hash algorithms.
+        const HASH_COUNT: usize = 4;
+        const ALL_HASHES: [HashAlg; HASH_COUNT] = [
+            HashAlg::Sha1,
+            HashAlg::Sha256,
+            HashAlg::Sha384,
+            HashAlg::Sha512,
+        ];
+
+        let signing_key = TestKey::rsa_2048();
+        let public_key =
+            extract_rsa_public_key(&signing_key.spki()).expect("RFC 9500 RSA SPKI parses");
+        let rsa_signer = signing_key
+            .rsa_signing_key()
+            .expect("RFC 9500 test key is RSA");
+
+        for hash in ALL_HASHES {
+            let signature = signing_key
+                .sign_iso9796_2_ds1(hash, CHALLENGE)
+                .expect("RSA test key produces ISO 9796-2 DS1 signature");
+            let recovered = public_key
+                .verify_iso9796_2_ds1(CHALLENGE, &signature)
+                .expect("valid ISO 9796-2 DS1 signature must verify");
+            assert_eq!(recovered.hash, hash);
+            let trailer_len = match hash {
+                HashAlg::Sha1 => ISO9796_DS1_IMPLICIT_TRAILER_LEN,
+                HashAlg::Sha256 | HashAlg::Sha384 | HashAlg::Sha512 => {
+                    ISO9796_DS1_EXPLICIT_TRAILER_LEN
+                }
+            };
+            let expected_m1_len = RSA_2048_MODULUS_BYTE_LEN
+                - ISO9796_DS1_LEADING_LEN
+                - hash.digest_len()
+                - trailer_len;
+            assert_eq!(recovered.m1.len(), expected_m1_len);
+
+            assert_err_eq(
+                public_key.verify_iso9796_2_ds1(WRONG_CHALLENGE, &signature),
+                &RsaVerifyError::BadDigest,
+            );
+        }
+
+        // Wrong leading byte: a PKCS#1 v1.5 signature recovers starting with the
+        // EMSA leading zero rather than ISO9796_DS1_LEADING_BYTE.
+        let pkcs1_sig = signing_key.sign_with(HashAlgorithm::Sha256, CHALLENGE);
+        assert_err_eq(
+            public_key.verify_iso9796_2_ds1(CHALLENGE, &pkcs1_sig),
+            &RsaVerifyError::BadPadding,
+        );
+
+        // Unknown trailer terminator byte.
+        let mut bad_trailer_block = vec![NEGATIVE_BLOCK_FILL; RSA_2048_MODULUS_BYTE_LEN];
+        if let Some(first) = bad_trailer_block.first_mut() {
+            *first = ISO9796_DS1_LEADING_BYTE;
+        }
+        if let Some(last) = bad_trailer_block.last_mut() {
+            *last = BAD_TRAILER_BYTE;
+        }
+        let bad_trailer_sig = rsa_signer.sign_raw_encoded(&bad_trailer_block);
+        assert_err_eq(
+            public_key.verify_iso9796_2_ds1(CHALLENGE, &bad_trailer_sig),
+            &RsaVerifyError::BadPadding,
+        );
+
+        // Unknown hash-function identifier before explicit trailer end byte.
+        let mut bad_hfi_block = vec![NEGATIVE_BLOCK_FILL; RSA_2048_MODULUS_BYTE_LEN];
+        if let Some(first) = bad_hfi_block.first_mut() {
+            *first = ISO9796_DS1_LEADING_BYTE;
+        }
+        let hfi_index = RSA_2048_MODULUS_BYTE_LEN - ISO9796_DS1_EXPLICIT_TRAILER_LEN;
+        if let Some(slot) = bad_hfi_block.get_mut(hfi_index) {
+            *slot = UNKNOWN_HFI_BYTE;
+        }
+        if let Some(last) = bad_hfi_block.last_mut() {
+            *last = ISO9796_DS1_TRAILER_EXPLICIT_END;
+        }
+        let bad_hfi_sig = rsa_signer.sign_raw_encoded(&bad_hfi_block);
+        assert_err_eq(
+            public_key.verify_iso9796_2_ds1(CHALLENGE, &bad_hfi_sig),
+            &RsaVerifyError::BadPadding,
+        );
+
+        // Signature length mismatch.
+        let short_sig = vec![SIGNATURE_FILL_BYTE; HALF_K_SIGNATURE_BYTE_LEN];
+        assert_err_eq(
+            public_key.verify_iso9796_2_ds1(CHALLENGE, &short_sig),
+            &RsaVerifyError::SignatureOutOfRange,
+        );
     }
 }

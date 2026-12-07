@@ -1317,6 +1317,7 @@ impl EssHashAlgorithm {
             // signer-cert identifier; verifiers must implement it
             // to check existing signatures. New signatures use
             // SHA-256 (see `cades` ESSCertIDv2).
+            // codeql[rust/weak-sensitive-data-hashing]: RFC 5035 s4 ESSCertID verifies legacy public-certificate hashes.
             Self::Sha1 => Sha1::digest(input).to_vec(),
             Self::Sha256 => Sha256::digest(input).to_vec(),
             Self::Sha384 => Sha384::digest(input).to_vec(),

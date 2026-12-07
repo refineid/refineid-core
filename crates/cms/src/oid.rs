@@ -226,6 +226,10 @@ pub mod known {
 
     // ---- X.509 standard extensions (RFC 5280, id-ce = 2.5.29) ----
 
+    /// `2.5.29.35` -- id-ce-authorityKeyIdentifier.
+    pub const AUTHORITY_KEY_IDENTIFIER: Oid<'static> =
+        Oid::const_new(::const_oid::ObjectIdentifier::new_unwrap("2.5.29.35").as_bytes());
+
     /// `2.5.29.19` -- id-ce-basicConstraints (critical in FINEID S2).
     pub const BASIC_CONSTRAINTS: Oid<'static> =
         Oid::const_new(::const_oid::ObjectIdentifier::new_unwrap("2.5.29.19").as_bytes());
@@ -255,6 +259,10 @@ pub mod known {
     /// `2.5.4.6` -- id-at-countryName.
     pub const COUNTRY_NAME: Oid<'static> =
         Oid::const_new(::const_oid::ObjectIdentifier::new_unwrap("2.5.4.6").as_bytes());
+
+    /// `2.5.4.10` -- id-at-organizationName.
+    pub const ORGANIZATION_NAME: Oid<'static> =
+        Oid::const_new(::const_oid::ObjectIdentifier::new_unwrap("2.5.4.10").as_bytes());
 
     /// `2.5.29.31` -- id-ce-cRLDistributionPoints.
     pub const CRL_DISTRIBUTION_POINTS: Oid<'static> =
@@ -326,6 +334,24 @@ pub mod known {
     /// `1.3.6.1.5.5.7.3.8` -- id-kp-timeStamping.
     pub const KP_TIME_STAMPING: Oid<'static> =
         Oid::const_new(::const_oid::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.8").as_bytes());
+
+    /// `2.5.29.37.0` -- anyExtendedKeyUsage (RFC 5280 §4.2.1.12).
+    pub const ANY_EXTENDED_KEY_USAGE: Oid<'static> =
+        Oid::const_new(::const_oid::ObjectIdentifier::new_unwrap("2.5.29.37.0").as_bytes());
+
+    /// `1.3.6.1.4.1.311.10.3.12` -- szOID_DOCUMENT_SIGNING (Microsoft Document Signing).
+    pub const KP_DOCUMENT_SIGNING: Oid<'static> = Oid::const_new(
+        ::const_oid::ObjectIdentifier::new_unwrap("1.3.6.1.4.1.311.10.3.12").as_bytes(),
+    );
+
+    /// `1.2.840.113583.1.1.5` -- Adobe Authentic Documents / Document Vault.
+    pub const KP_ADOBE_AUTHENTIC_DOCUMENTS: Oid<'static> = Oid::const_new(
+        ::const_oid::ObjectIdentifier::new_unwrap("1.2.840.113583.1.1.5").as_bytes(),
+    );
+
+    /// `1.3.6.1.5.5.7.3.36` -- id-kp-documentSigning (RFC 9336).
+    pub const KP_RFC9336_DOCUMENT_SIGNING: Oid<'static> =
+        Oid::const_new(::const_oid::ObjectIdentifier::new_unwrap("1.3.6.1.5.5.7.3.36").as_bytes());
 
     // ---- Signature & public-key algorithms (PKCS #1, ANSI X9.62) ----
     //
@@ -500,6 +526,13 @@ pub mod known {
     pub const ATS_HASH_INDEX_V3: Oid<'static> =
         Oid::const_new(::const_oid::ObjectIdentifier::new_unwrap("0.4.0.19122.1.5").as_bytes());
 
+    // ---- ICAO 9303 ----
+
+    /// `2.23.136.1.1.1` -- id-icao-mrtd-security-ldsSecurityObject
+    /// (ICAO 9303-10) -- the SOD eContentType.
+    pub const ICAO_LDS_SECURITY_OBJECT: Oid<'static> =
+        Oid::const_new(::const_oid::ObjectIdentifier::new_unwrap("2.23.136.1.1.1").as_bytes());
+
     // ---- OCSP response types (RFC 6960) ----
 
     /// `1.3.6.1.5.5.7.48.1.1` -- id-pkix-ocsp-basic.
@@ -565,6 +598,11 @@ mod tests {
     }
 
     #[test]
+    fn display_dn_organization_name() {
+        assert_eq!(format!("{}", known::ORGANIZATION_NAME), "2.5.4.10");
+    }
+
+    #[test]
     fn display_dn_given_name() {
         // A single-byte arc value past forty renders directly in
         // the dotted form.
@@ -618,6 +656,11 @@ mod tests {
     }
 
     #[test]
+    fn display_authority_key_identifier() {
+        assert_eq!(format!("{}", known::AUTHORITY_KEY_IDENTIFIER), "2.5.29.35");
+    }
+
+    #[test]
     fn display_aia() {
         assert_eq!(
             format!("{}", known::AUTHORITY_INFO_ACCESS),
@@ -639,6 +682,19 @@ mod tests {
         assert_eq!(
             format!("{}", known::ARCHIVE_TIME_STAMP_V3),
             "0.4.0.1733.2.4"
+        );
+    }
+
+    #[test]
+    fn display_extended_key_usages() {
+        assert_eq!(format!("{}", known::ANY_EXTENDED_KEY_USAGE), "2.5.29.37.0");
+        assert_eq!(
+            format!("{}", known::KP_DOCUMENT_SIGNING),
+            "1.3.6.1.4.1.311.10.3.12"
+        );
+        assert_eq!(
+            format!("{}", known::KP_ADOBE_AUTHENTIC_DOCUMENTS),
+            "1.2.840.113583.1.1.5"
         );
     }
 

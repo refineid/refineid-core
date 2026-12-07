@@ -1615,16 +1615,17 @@ impl SignerInfo<'_> {
                     ecdsa::extract_ec_pubkey(signer_spki.as_der()).ok_or(CmsError::BadSignerKey)?;
                 let digest = self.digest_algorithm.digest(payload);
                 let sig = Signature::<EcdsaDer>::new(self.signature.to_vec());
-                ecdsa::verify_prehashed(&curve, &pubkey, &sig, &digest).map_err(|error| match error
-                {
-                    EcdsaError::BadSignature | EcdsaError::SigOutOfRange => {
-                        CmsError::SignatureShape
-                    }
-                    EcdsaError::BadModulus
-                    | EcdsaError::BadPublicKey
-                    | EcdsaError::NotInvertible
-                    | EcdsaError::VerifyFailed => CmsError::Ecdsa(error),
-                })
+                ecdsa::verify_prehashed(curve, &pubkey, &sig, &digest).map_err(
+                    |error| match error {
+                        EcdsaError::BadSignature | EcdsaError::SigOutOfRange => {
+                            CmsError::SignatureShape
+                        }
+                        EcdsaError::BadModulus
+                        | EcdsaError::BadPublicKey
+                        | EcdsaError::NotInvertible
+                        | EcdsaError::VerifyFailed => CmsError::Ecdsa(error),
+                    },
+                )
             }
             (SignatureScheme::RsaPkcs1, PublicKeyAlgorithm::Ec(_))
             | (SignatureScheme::Ecdsa, PublicKeyAlgorithm::Rsa { .. }) => {
@@ -2516,9 +2517,11 @@ mod tests {
     }
 
     /// A 20-octet salt, the SHA-1 length, ASCII.
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test RSA-PSS salt fixture.
     const KIT_SHORT_PSS_SALT: &[u8] = b"a twenty-octet salt.";
 
     /// The RSA-PSS salt of the kit signatures, ASCII.
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test RSA-PSS salt fixture.
     const KIT_PSS_SALT: &[u8; testkit::PSS_SALT_LEN] = b"synthetic RSA-PSS salt, 32 bytes";
 
     #[test]

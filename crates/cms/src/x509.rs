@@ -32,6 +32,9 @@ use crate::container::{
     EcdsaDer, RsaPkcs1Sha256, RsaPkcs1Sha384, RsaPkcs1Sha512, RsaPssSha256, Signature,
 };
 use crate::ecdsa::{EcdsaError, Sec1UncompressedPoint, extract_ec_pubkey, verify_prehashed};
+use crate::identity::{
+    CommonName, GivenNamesText, OrganizationName, Peuin, SplitGivenNames, SubjectIdentity, Surname,
+};
 use crate::oid::{Oid, known};
 use crate::rsa::{
     RsaModulus, RsaPublicExponent, RsaPublicKey, RsaVerifyError, verify_pkcs1v15_sha384,
@@ -68,6 +71,9 @@ impl BerTag for X509ContextExplicit3 {
 
 /// Universal ASN.1 NULL tag used by the OCSP no-check extension.
 const TAG_NULL: u16 = 0x05;
+/// Context-specific primitive `[0]` (`keyIdentifier` inside
+/// `AuthorityKeyIdentifier`, RFC 5280 §4.2.1.1).
+const TAG_AKI_KEY_IDENTIFIER: u16 = 0x80;
 
 // ----- OIDs -----
 //
@@ -83,6 +89,10 @@ const OID_KEY_USAGE: Oid<'static> = known::KEY_USAGE;
 const OID_BASIC_CONSTRAINTS: Oid<'static> = known::BASIC_CONSTRAINTS;
 /// `OID_EXT_KEY_USAGE` constant.
 const OID_EXT_KEY_USAGE: Oid<'static> = known::EXT_KEY_USAGE;
+/// `OID_SUBJECT_KEY_IDENTIFIER` constant.
+const OID_SUBJECT_KEY_IDENTIFIER: Oid<'static> = known::SUBJECT_KEY_IDENTIFIER;
+/// `OID_AUTHORITY_KEY_IDENTIFIER` constant.
+const OID_AUTHORITY_KEY_IDENTIFIER: Oid<'static> = known::AUTHORITY_KEY_IDENTIFIER;
 
 /// `OID_RSA_ENCRYPTION` constant.
 const OID_RSA_ENCRYPTION: Oid<'static> = known::RSA_ENCRYPTION;
@@ -110,6 +120,12 @@ const OID_KP_EMAIL_PROTECTION: Oid<'static> = known::KP_EMAIL_PROTECTION;
 const OID_KP_TIME_STAMPING: Oid<'static> = known::KP_TIME_STAMPING;
 /// `OID_KP_OCSP_SIGNING` constant.
 const OID_KP_OCSP_SIGNING: Oid<'static> = known::KP_OCSP_SIGNING;
+/// `OID_ANY_EXTENDED_KEY_USAGE` constant.
+const OID_ANY_EXTENDED_KEY_USAGE: Oid<'static> = known::ANY_EXTENDED_KEY_USAGE;
+/// `OID_KP_DOCUMENT_SIGNING` constant.
+const OID_KP_DOCUMENT_SIGNING: Oid<'static> = known::KP_DOCUMENT_SIGNING;
+/// `OID_KP_ADOBE_AUTHENTIC_DOCUMENTS` constant.
+const OID_KP_ADOBE_AUTHENTIC_DOCUMENTS: Oid<'static> = known::KP_ADOBE_AUTHENTIC_DOCUMENTS;
 
 // ----- Errors -----
 
@@ -287,7 +303,7 @@ pub struct Certificate<'a> {
     pub signature_bits: SignatureOctets<'a>,
 }
 
-impl Certificate<'_> {
+impl<'a> Certificate<'a> {
     /// Verify that this certificate was signed by `issuer`. Looks
     /// up the signature algorithm from `self` and pulls the
     /// issuer's public key from the issuer cert's SPKI.
@@ -307,21 +323,43 @@ impl Certificate<'_> {
             issuer_spki: issuer.spki,
         })
     }
+
+    /// Return the Subject Key Identifier (`2.5.29.14`, RFC 5280
+    /// §4.2.1.2) key-identifier octets when present and well formed.
+    ///
+    /// Returns `None` when the extension is absent, empty, or malformed.
+    #[must_use]
+    pub fn subject_key_identifier(&self) -> Option<&'a [u8]> {
+        self.extensions
+            .and_then(X509Helpers::extract_subject_key_identifier)
+    }
+
+    /// Return the `keyIdentifier` field (`[0] IMPLICIT OCTET STRING`)
+    /// of the Authority Key Identifier extension (`2.5.29.35`, RFC 5280
+    /// §4.2.1.1) when present and well formed.
+    ///
+    /// Returns `None` when the extension or its `keyIdentifier` field is
+    /// absent, empty, duplicated, or malformed.
+    #[must_use]
+    pub fn authority_key_identifier_key_id(&self) -> Option<&'a [u8]> {
+        self.extensions
+            .and_then(X509Helpers::extract_authority_key_identifier_key_id)
+    }
 }
 
 /// A typed X.509 `Name` (Distinguished Name) view.
 ///
 /// Wraps the DER bytes of a `RDNSequence` so callers pass a `Name`,
 /// never a raw `&[u8]` DN blob. A `Name` is one DER TLV; the
-/// `RelativeDistinguishedName`s inside it are not walked. That is
-/// enough for what consumers do with it: compare it byte for byte with
-/// another name, and hash it for an OCSP `IssuerNameHash`.
-/// [`Name::try_from`] is the boundary that mints one from raw bytes.
+/// `RelativeDistinguishedName`s inside it are not walked at
+/// construction. [`Name::try_from`] is the boundary that mints one
+/// from raw bytes.
 ///
 /// `PartialEq`/`Eq` compare the underlying DN DER byte-for-byte --
-/// the exact-match test certificate-chain building uses to pair a
-/// subject DN against an issuer DN (RFC 5280 §6.1 name chaining,
-/// the byte-identical case).
+/// the exact-match test for OCSP `IssuerNameHash` and byte-identical
+/// comparisons. Use [`Name::semantically_eq`] for RFC 5280 §7.1
+/// Distinguished Name matching across re-encoded string types,
+/// case/whitespace differences, and unordered multi-valued RDNs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Name<'a> {
     /// DER bytes of the `RDNSequence` (the whole `Name` SEQUENCE).
@@ -329,18 +367,119 @@ pub struct Name<'a> {
 }
 
 impl<'a> Name<'a> {
-    /// Wrap DN bytes taken whole from a parsed structure (e.g. the
-    /// `subject`/`issuer` field of a parsed [`Certificate`]), whose
-    /// parser read them as one TLV. No further check.
-    #[must_use]
-    pub(crate) const fn from_validated(dn_der: &'a [u8]) -> Self {
-        Self { dn_der }
-    }
-
     /// The DN's DER bytes (e.g. for an OCSP `IssuerNameHash`).
     #[must_use]
     pub const fn as_der(&self) -> &'a [u8] {
         self.dn_der
+    }
+
+    /// Return the last matching `DirectoryString` (or `IA5String`) DN
+    /// attribute whose type OID matches `oid_body`.
+    ///
+    /// Fails closed (`None`) when this `Name` is malformed or carries no
+    /// matching decodable attribute.
+    #[must_use]
+    pub fn dn_attribute(&self, oid_body: Oid<'_>) -> Option<String> {
+        let rdns = X509Helpers::decode_name_rdns(self.dn_der)?;
+        let mut found: Option<String> = None;
+        for rdn in rdns {
+            for (oid, value) in rdn {
+                if oid == oid_body
+                    && let Some(text) = X509Helpers::decode_directory_string(value)
+                {
+                    found = Some(text);
+                }
+            }
+        }
+        found
+    }
+
+    /// `commonName` (X.520 `cn`, OID `2.5.4.3`).
+    #[must_use]
+    pub fn common_name(&self) -> Option<CommonName> {
+        CommonName::new(self.dn_attribute(known::COMMON_NAME)?).ok()
+    }
+
+    /// `surName` (X.520 `sn`, OID `2.5.4.4`).
+    #[must_use]
+    pub fn surname(&self) -> Option<Surname> {
+        Surname::new(self.dn_attribute(known::SURNAME)?).ok()
+    }
+
+    /// `givenName` (X.520 `gn`, OID `2.5.4.42`), split into typed slots.
+    #[must_use]
+    pub fn given_names(&self) -> SplitGivenNames {
+        self.dn_attribute(known::GIVEN_NAME)
+            .map_or_else(SplitGivenNames::default, |raw| {
+                GivenNamesText::new(raw)
+                    .map_or_else(|_err| SplitGivenNames::default(), |text| text.split())
+            })
+    }
+
+    /// `organizationName` (X.520 `o`, OID `2.5.4.10`), verbatim. Present
+    /// on an organization card's certificate, absent on a citizen's.
+    #[must_use]
+    pub fn organization_name(&self) -> Option<OrganizationName> {
+        OrganizationName::new(self.dn_attribute(known::ORGANIZATION_NAME)?).ok()
+    }
+
+    /// PEUIN / SATU from the `serialNumber` DN attribute (OID `2.5.4.5`).
+    #[must_use]
+    pub fn peuin(&self) -> Option<Peuin> {
+        Peuin::new(&self.dn_attribute(known::SERIAL_NUMBER)?).ok()
+    }
+
+    /// Extract all typed subject identity attributes into a
+    /// [`SubjectIdentity`].
+    #[must_use]
+    pub fn subject_identity(&self) -> SubjectIdentity {
+        SubjectIdentity::from_name(*self)
+    }
+
+    /// Compare two Distinguished Names for semantic equality per
+    /// RFC 5280 §7.1 and RFC 4518:
+    ///
+    /// - `RDNSequence` order is significant;
+    /// - within each `RelativeDistinguishedName` (`SET OF`), attribute
+    ///   order is insignificant and matched one-to-one;
+    /// - attribute type OIDs must match;
+    /// - `DirectoryString` values (`UTF8String`, `PrintableString`,
+    ///   `TeletexString`, `BMPString`, `UniversalString`) compare equal
+    ///   across encodings after case folding and whitespace collapsing;
+    /// - `IA5String` values compare case-insensitively with whitespace
+    ///   collapsing against other `IA5String` values;
+    /// - all other attribute value types require identical tag and bytes.
+    ///
+    /// Fails closed (`false`) if either `Name` is malformed.
+    #[must_use]
+    pub fn semantically_eq(&self, other: Name<'_>) -> bool {
+        let Some(lhs_rdns) = X509Helpers::decode_name_rdns(self.dn_der) else {
+            return false;
+        };
+        let Some(rhs_rdns) = X509Helpers::decode_name_rdns(other.dn_der) else {
+            return false;
+        };
+        if lhs_rdns.len() != rhs_rdns.len() {
+            return false;
+        }
+        lhs_rdns.iter().zip(rhs_rdns.iter()).all(|(lhs, rhs)| {
+            if lhs.len() != rhs.len() {
+                return false;
+            }
+            let mut matched = vec![false; rhs.len()];
+            lhs.iter().all(|lhs_atv| {
+                for (index, rhs_atv) in rhs.iter().enumerate() {
+                    if let Some(slot) = matched.get_mut(index)
+                        && !*slot
+                        && X509Helpers::atvs_semantically_eq(*lhs_atv, *rhs_atv)
+                    {
+                        *slot = true;
+                        return true;
+                    }
+                }
+                false
+            })
+        })
     }
 }
 
@@ -357,7 +496,7 @@ impl<'a> TryFrom<&'a [u8]> for Name<'a> {
         if any.tag() != Tag::Sequence {
             return Err(X509Error::UnexpectedStructure("Name not SEQUENCE"));
         }
-        Ok(Self::from_validated(dn_der))
+        Ok(Self { dn_der })
     }
 }
 
@@ -474,13 +613,22 @@ impl<'a> Certificate<'a> {
         let sig_tlv = reader
             .tlv_bytes()
             .map_err(|_ignored| X509Error::UnexpectedStructure("signature"))?;
+        if !reader.is_finished() {
+            return Err(X509Error::UnexpectedStructure(
+                "Certificate trailing fields",
+            ));
+        }
 
         // signatureAlgorithm SEQUENCE { OID, params? } -- the OID body
         // (input-borrowed) feeds the project's Oid wrapper. `Oid::new`
         // rejects empty content / unterminated arcs.
-        let sig_alg = AnyRef::from_der(sig_alg_tlv).map_err(|_ignored| {
-            X509Error::UnexpectedStructure("signatureAlgorithm not SEQUENCE")
-        })?;
+        let sig_alg = AnyRef::from_der(sig_alg_tlv)
+            .map_err(|_ignored| X509Error::UnexpectedStructure("signatureAlgorithm not a TLV"))?;
+        if sig_alg.tag() != Tag::Sequence {
+            return Err(X509Error::UnexpectedStructure(
+                "signatureAlgorithm not SEQUENCE",
+            ));
+        }
         let mut alg_reader = SliceReader::new(sig_alg.value())
             .map_err(|_ignored| X509Error::UnexpectedStructure("signatureAlgorithm body"))?;
         let oid_tlv = alg_reader
@@ -489,9 +637,25 @@ impl<'a> Certificate<'a> {
         let oid_any = AnyRef::from_der(oid_tlv).map_err(|_ignored| {
             X509Error::UnexpectedStructure("signatureAlgorithm OID malformed")
         })?;
+        if oid_any.tag() != Tag::ObjectIdentifier {
+            return Err(X509Error::UnexpectedStructure(
+                "signatureAlgorithm OID not OBJECT IDENTIFIER",
+            ));
+        }
         let signature_alg_oid = Oid::new(oid_any.value()).or(Err(
             X509Error::UnexpectedStructure("signatureAlgorithm OID malformed"),
         ))?;
+        if !alg_reader.is_finished() {
+            let _parameters = AnyRef::from_der(alg_reader.tlv_bytes().map_err(|_ignored| {
+                X509Error::UnexpectedStructure("signatureAlgorithm parameters")
+            })?)
+            .map_err(|_ignored| X509Error::UnexpectedStructure("signatureAlgorithm parameters"))?;
+            if !alg_reader.is_finished() {
+                return Err(X509Error::UnexpectedStructure(
+                    "signatureAlgorithm trailing fields",
+                ));
+            }
+        }
 
         // signature BIT STRING (RFC 5280 sec.4.1.1.3) -- whole octets
         // behind a zero unused-bits octet.
@@ -528,9 +692,9 @@ struct ParsedTbs<'a> {
 /// [`Certificate`].
 ///
 /// RFC 5280 §4.1.2 -- `TBSCertificate` carries every field
-/// covered by the issuer's signature. `tbs_der` is the
-/// unwrapped SEQUENCE bytes (the parser pre-strips the outer
-/// tag); `raw` is the full certificate DER; `signature_alg_oid`
+/// covered by the issuer's signature. `tbs_der` is the whole
+/// `TBSCertificate` `SEQUENCE` TLV (tag, length, and value);
+/// `raw` is the full certificate DER; `signature_alg_oid`
 /// and `signature_bits` come from the outer wrapper. Caller
 /// compares the returned inner `signature` field with the wrapper's
 /// `signatureAlgorithm`.
@@ -548,17 +712,59 @@ fn parse_tbs<'a>(
     //     validity        SEQUENCE { notBefore Time, notAfter Time },
     //     subject         Name,
     //     subjectPublicKeyInfo SubjectPublicKeyInfo,
-    //     ...
+    //     issuerUniqueID  [1] IMPLICIT UniqueIdentifier OPTIONAL,
+    //     subjectUniqueID [2] IMPLICIT UniqueIdentifier OPTIONAL,
     //     extensions      [3] EXPLICIT Extensions OPTIONAL
     // }
-    use spki::der::asn1::AnyRef;
+    use spki::der::asn1::{AnyRef, UintRef};
     use spki::der::{Decode as _, Reader as _, SliceReader, Tag, TagNumber, Tagged as _};
 
-    // [0] EXPLICIT version wrapper / [3] EXPLICIT extensions wrapper
-    // context tags (constructed).
+    /// X.509 `TBSCertificate` `Version` values (RFC 5280 §4.1.2.1).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TbsVersion {
+        /// `v1(0)` -- default when `[0]` is absent.
+        V1,
+        /// `v2(1)` -- permits `issuerUniqueID` and `subjectUniqueID`.
+        V2,
+        /// `v3(2)` -- permits `issuerUniqueID`, `subjectUniqueID`, and `extensions`.
+        V3,
+    }
+
+    /// Progression through the optional trailing fields of `TBSCertificate`
+    /// (`issuerUniqueID [1]`, `subjectUniqueID [2]`, `extensions [3]`) per
+    /// RFC 5280 §4.1.2.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TrailingStage {
+        /// Before any optional trailing field.
+        BeforeIssuerUniqueId,
+        /// After `issuerUniqueID [1]`.
+        AfterIssuerUniqueId,
+        /// After `subjectUniqueID [2]`.
+        AfterSubjectUniqueId,
+        /// After `extensions [3]`; no further fields may follow.
+        AfterExtensions,
+    }
+
+    /// `Version` `v1(0)` (RFC 5280 §4.1).
+    const X509_VERSION_V1: u8 = 0;
+    /// `Version` `v2(1)` (RFC 5280 §4.1).
+    const X509_VERSION_V2: u8 = 1;
+    /// `Version` `v3(2)` (RFC 5280 §4.1).
+    const X509_VERSION_V3: u8 = 2;
+
+    // [0] EXPLICIT version wrapper / [1], [2] IMPLICIT UniqueIdentifier /
+    // [3] EXPLICIT extensions wrapper context tags.
     const VERSION_TAG: Tag = Tag::ContextSpecific {
         constructed: true,
         number: TagNumber(0),
+    };
+    const ISSUER_UNIQUE_ID_TAG: Tag = Tag::ContextSpecific {
+        constructed: false,
+        number: TagNumber(1),
+    };
+    const SUBJECT_UNIQUE_ID_TAG: Tag = Tag::ContextSpecific {
+        constructed: false,
+        number: TagNumber(2),
     };
     const EXTENSIONS_TAG: Tag = Tag::ContextSpecific {
         constructed: true,
@@ -576,22 +782,32 @@ fn parse_tbs<'a>(
         .map_err(|_ignored| X509Error::UnexpectedStructure("tbsCertificate body"))?;
 
     // version [0] EXPLICIT (optional) then serialNumber INTEGER. Read
-    // the first child; if it is the [0] wrapper, the serial is next.
+    // the first child; if it is the [0] wrapper, validate its inner
+    // RFC 5280 Version (0..=2) and read the serial next.
     let first = AnyRef::from_der(
         reader
             .tlv_bytes()
             .map_err(|_ignored| X509Error::UnexpectedStructure("TBS first field"))?,
     )
     .map_err(|_ignored| X509Error::UnexpectedStructure("TBS first field"))?;
-    let serial_any = if first.tag() == VERSION_TAG {
-        AnyRef::from_der(
+    let (tbs_version, serial_any) = if first.tag() == VERSION_TAG {
+        let version_uint = UintRef::from_der(first.value())
+            .map_err(|_ignored| X509Error::UnexpectedStructure("TBS version"))?;
+        let parsed_version = match version_uint.as_bytes() {
+            [] | [X509_VERSION_V1] => TbsVersion::V1,
+            [X509_VERSION_V2] => TbsVersion::V2,
+            [X509_VERSION_V3] => TbsVersion::V3,
+            _ => return Err(X509Error::UnexpectedStructure("TBS version")),
+        };
+        let next = AnyRef::from_der(
             reader
                 .tlv_bytes()
                 .map_err(|_ignored| X509Error::UnexpectedStructure("serialNumber"))?,
         )
-        .map_err(|_ignored| X509Error::UnexpectedStructure("serialNumber"))?
+        .map_err(|_ignored| X509Error::UnexpectedStructure("serialNumber"))?;
+        (parsed_version, next)
     } else {
-        first
+        (TbsVersion::V1, first)
     };
     let serial_der = SerialNumber::parse(serial_any)?;
 
@@ -601,13 +817,12 @@ fn parse_tbs<'a>(
         .tlv_bytes()
         .map_err(|_ignored| X509Error::UnexpectedStructure("TBS signature alg"))?;
 
-    // issuer Name -- the whole TLV bytes (tag/len/value), read as one
-    // TLV by the walk above and wrapped as they are.
-    let issuer = Name::from_validated(
+    // issuer Name -- validated as a single SEQUENCE TLV via Name::try_from.
+    let issuer = Name::try_from(
         reader
             .tlv_bytes()
             .map_err(|_ignored| X509Error::UnexpectedStructure("issuer"))?,
-    );
+    )?;
 
     // validity SEQUENCE { notBefore, notAfter } -- decoded by
     // x509-cert from the whole TLV bytes.
@@ -622,12 +837,12 @@ fn parse_tbs<'a>(
         validity.not_after.to_date_time(),
     );
 
-    // subject Name -- the whole SEQUENCE bytes.
-    let subject = Name::from_validated(
+    // subject Name -- validated as a single SEQUENCE TLV via Name::try_from.
+    let subject = Name::try_from(
         reader
             .tlv_bytes()
             .map_err(|_ignored| X509Error::UnexpectedStructure("subject"))?,
-    );
+    )?;
 
     // subjectPublicKeyInfo -- whole SEQUENCE bytes, parse-validated
     // via SpkiDer.
@@ -636,8 +851,10 @@ fn parse_tbs<'a>(
         .map_err(|_ignored| X509Error::UnexpectedStructure("subjectPublicKeyInfo"))?;
     let spki: SpkiDer<'_> = spki_der_bytes.try_into()?;
 
-    // Remaining children may be issuerUniqueID [1], subjectUniqueID
-    // [2], and extensions [3] EXPLICIT. We only care about extensions.
+    // Remaining optional children: issuerUniqueID [1] IMPLICIT BIT STRING,
+    // subjectUniqueID [2] IMPLICIT BIT STRING, and extensions [3] EXPLICIT
+    // Extensions, in strictly ascending tag order without duplicates.
+    let mut stage = TrailingStage::BeforeIssuerUniqueId;
     let mut extensions: Option<&[u8]> = None;
     while !reader.is_finished() {
         let child = AnyRef::from_der(
@@ -646,12 +863,39 @@ fn parse_tbs<'a>(
                 .map_err(|_ignored| X509Error::UnexpectedStructure("TBS trailing field"))?,
         )
         .map_err(|_ignored| X509Error::UnexpectedStructure("TBS trailing field"))?;
-        if child.tag() == EXTENSIONS_TAG {
-            // [3] EXPLICIT wraps a SEQUENCE OF Extension; carry that
-            // inner SEQUENCE's value bytes.
+        if child.tag() == ISSUER_UNIQUE_ID_TAG
+            && matches!(tbs_version, TbsVersion::V2 | TbsVersion::V3)
+            && matches!(stage, TrailingStage::BeforeIssuerUniqueId)
+        {
+            X509Helpers::validate_implicit_bit_string(child.value(), "issuerUniqueID")?;
+            stage = TrailingStage::AfterIssuerUniqueId;
+        } else if child.tag() == SUBJECT_UNIQUE_ID_TAG
+            && matches!(tbs_version, TbsVersion::V2 | TbsVersion::V3)
+            && matches!(
+                stage,
+                TrailingStage::BeforeIssuerUniqueId | TrailingStage::AfterIssuerUniqueId
+            )
+        {
+            X509Helpers::validate_implicit_bit_string(child.value(), "subjectUniqueID")?;
+            stage = TrailingStage::AfterSubjectUniqueId;
+        } else if child.tag() == EXTENSIONS_TAG
+            && matches!(tbs_version, TbsVersion::V3)
+            && !matches!(stage, TrailingStage::AfterExtensions)
+        {
+            // [3] EXPLICIT wraps a non-empty SEQUENCE OF Extension (RFC 5280
+            // §4.1.2.9, §4.2); carry that inner SEQUENCE's value bytes.
             let inner_seq = AnyRef::from_der(child.value())
-                .map_err(|_ignored| X509Error::UnexpectedStructure("extensions not SEQUENCE"))?;
+                .map_err(|_ignored| X509Error::UnexpectedStructure("extensions not a TLV"))?;
+            if inner_seq.tag() != Tag::Sequence {
+                return Err(X509Error::UnexpectedStructure("extensions not SEQUENCE"));
+            }
+            if inner_seq.value().is_empty() {
+                return Err(X509Error::UnexpectedStructure("empty extensions"));
+            }
             extensions = Some(inner_seq.value());
+            stage = TrailingStage::AfterExtensions;
+        } else {
+            return Err(X509Error::UnexpectedStructure("TBS trailing field"));
         }
     }
 
@@ -679,6 +923,25 @@ fn parse_tbs<'a>(
 struct X509Helpers;
 
 impl X509Helpers {
+    /// Validate the value bytes of an `IMPLICIT BIT STRING` field under DER
+    /// rules (X.690 §8.6, §11.2.1): leading unused-bits count `0..=7`, zero
+    /// when no content octets follow, and unused low bits cleared.
+    fn validate_implicit_bit_string(value: &[u8], what: &'static str) -> Result<(), X509Error> {
+        let &[unused_bits, ref octets @ ..] = value else {
+            return Err(X509Error::UnexpectedStructure(what));
+        };
+        spki::der::asn1::BitStringRef::new(unused_bits, octets)
+            .map_err(|_ignored| X509Error::UnexpectedStructure(what))?;
+        if unused_bits > 0
+            && octets
+                .last()
+                .is_some_and(|&last| last & ((1_u8 << unused_bits) - 1) != 0)
+        {
+            return Err(X509Error::UnexpectedStructure(what));
+        }
+        Ok(())
+    }
+
     /// Find the first extension whose OID matches `oid_value`
     /// and return the wrapped `extnValue` OCTET STRING contents
     /// (the inner DER). The extension SEQUENCE is `{ OID,
@@ -686,11 +949,224 @@ impl X509Helpers {
     fn find_extension<'a>(extensions: &'a [u8], oid_value: Oid<'_>) -> Option<&'a [u8]> {
         find_extension_with_meta(extensions, oid_value).map(|m| m.value)
     }
+
+    /// Decode `SubjectKeyIdentifier ::= OCTET STRING` (RFC 5280 §4.2.1.2).
+    fn extract_subject_key_identifier(extensions: &[u8]) -> Option<&[u8]> {
+        let extn_value = Self::find_extension(extensions, OID_SUBJECT_KEY_IDENTIFIER)?;
+        let octet = BerTlv::<OctetString>::parse(extn_value).ok()?;
+        if octet.size() != extn_value.len() || octet.value().is_empty() {
+            return None;
+        }
+        Some(octet.value())
+    }
+
+    /// Decode `AuthorityKeyIdentifier.keyIdentifier` (`[0] IMPLICIT
+    /// OCTET STRING`, RFC 5280 §4.2.1.1).
+    fn extract_authority_key_identifier_key_id(extensions: &[u8]) -> Option<&[u8]> {
+        let extn_value = Self::find_extension(extensions, OID_AUTHORITY_KEY_IDENTIFIER)?;
+        let seq = BerTlv::<Sequence>::parse(extn_value).ok()?;
+        if seq.size() != extn_value.len() {
+            return None;
+        }
+        let mut key_id: Option<&[u8]> = None;
+        for child in BerTlvIter::new(seq.value()) {
+            let child = child.ok()?;
+            if child.tag() == TAG_AKI_KEY_IDENTIFIER {
+                if key_id.is_some() || child.value().is_empty() {
+                    return None;
+                }
+                key_id = Some(child.value());
+            }
+        }
+        key_id
+    }
+
+    /// Decode an X.509 `Name` (`RDNSequence`) into its list of RDNs, each
+    /// containing `(AttributeType, AttributeValue)` pairs.
+    fn decode_name_rdns<'a>(
+        dn_der: &'a [u8],
+    ) -> Option<Vec<Vec<(Oid<'a>, spki::der::asn1::AnyRef<'a>)>>> {
+        use spki::der::asn1::AnyRef;
+        use spki::der::{Decode as _, Reader as _, SliceReader, Tag, Tagged as _};
+
+        let outer = AnyRef::from_der(dn_der).ok()?;
+        if outer.tag() != Tag::Sequence {
+            return None;
+        }
+        let mut rdn_reader = SliceReader::new(outer.value()).ok()?;
+        let mut rdns = Vec::new();
+        while !rdn_reader.is_finished() {
+            let rdn = AnyRef::from_der(rdn_reader.tlv_bytes().ok()?).ok()?;
+            if rdn.tag() != Tag::Set {
+                return None;
+            }
+            let mut atv_reader = SliceReader::new(rdn.value()).ok()?;
+            let mut atvs = Vec::new();
+            while !atv_reader.is_finished() {
+                let atv = AnyRef::from_der(atv_reader.tlv_bytes().ok()?).ok()?;
+                if atv.tag() != Tag::Sequence {
+                    return None;
+                }
+                let mut fields = SliceReader::new(atv.value()).ok()?;
+                let oid_any = AnyRef::from_der(fields.tlv_bytes().ok()?).ok()?;
+                if oid_any.tag() != Tag::ObjectIdentifier {
+                    return None;
+                }
+                let oid = Oid::new(oid_any.value()).ok()?;
+                let value = AnyRef::from_der(fields.tlv_bytes().ok()?).ok()?;
+                if !fields.is_finished() {
+                    return None;
+                }
+                atvs.push((oid, value));
+            }
+            if atvs.is_empty() {
+                return None;
+            }
+            rdns.push(atvs);
+        }
+        Some(rdns)
+    }
+
+    /// Compare two `AttributeTypeAndValue` entries per RFC 5280 §7.1.
+    fn atvs_semantically_eq(
+        lhs: (Oid<'_>, spki::der::asn1::AnyRef<'_>),
+        rhs: (Oid<'_>, spki::der::asn1::AnyRef<'_>),
+    ) -> bool {
+        use spki::der::{Tag, Tagged as _};
+
+        if lhs.0 != rhs.0 {
+            return false;
+        }
+        let lhs_tag = lhs.1.tag();
+        let rhs_tag = rhs.1.tag();
+        if Self::is_directory_string_tag(lhs_tag) && Self::is_directory_string_tag(rhs_tag) {
+            let Some(lhs_text) = Self::decode_asn1_string(lhs.1) else {
+                return false;
+            };
+            let Some(rhs_text) = Self::decode_asn1_string(rhs.1) else {
+                return false;
+            };
+            return Self::normalize_dn_string(&lhs_text) == Self::normalize_dn_string(&rhs_text);
+        }
+        if lhs_tag == Tag::Ia5String && rhs_tag == Tag::Ia5String {
+            let Some(lhs_text) = Self::decode_asn1_string(lhs.1) else {
+                return false;
+            };
+            let Some(rhs_text) = Self::decode_asn1_string(rhs.1) else {
+                return false;
+            };
+            return Self::normalize_dn_string(&lhs_text) == Self::normalize_dn_string(&rhs_text);
+        }
+        lhs_tag == rhs_tag && lhs.1.value() == rhs.1.value()
+    }
+
+    /// Whether `tag` belongs to ASN.1 `DirectoryString` (RFC 5280 §4.1.2.4).
+    const fn is_directory_string_tag(tag: spki::der::Tag) -> bool {
+        use spki::der::Tag;
+        matches!(
+            tag,
+            Tag::Utf8String | Tag::PrintableString | Tag::TeletexString | Tag::BmpString
+        )
+    }
+
+    /// Decode a `DirectoryString` or `IA5String` value to UTF-8 text for
+    /// DN attribute extraction (printable ASCII without control characters
+    /// for `PrintableString`, `IA5String`, and `TeletexString`; UCS-2
+    /// non-surrogate code units for `BMPString`).
+    fn decode_directory_string(any: spki::der::asn1::AnyRef<'_>) -> Option<String> {
+        use spki::der::{Tag, Tagged as _};
+        /// Octets per UCS-2 code unit in ASN.1 `BMPString` (X.690 §8.23.8).
+        const BMP_UNIT_BYTES: usize = 2;
+
+        let bytes = any.value();
+        match any.tag() {
+            Tag::Utf8String => core::str::from_utf8(bytes).ok().map(str::to_owned),
+            Tag::PrintableString | Tag::Ia5String | Tag::TeletexString => {
+                if !bytes
+                    .iter()
+                    .all(|&byte| byte.is_ascii() && !byte.is_ascii_control())
+                {
+                    return None;
+                }
+                core::str::from_utf8(bytes).ok().map(str::to_owned)
+            }
+            Tag::BmpString => {
+                let (chunks, remainder) = bytes.as_chunks::<BMP_UNIT_BYTES>();
+                if !remainder.is_empty() {
+                    return None;
+                }
+                let mut out = String::with_capacity(chunks.len());
+                for &[hi, lo] in chunks {
+                    // BMPString is UCS-2 (Basic Multilingual Plane only):
+                    // `char::from_u32` rejects UTF-16 surrogate code units.
+                    let code = u32::from(u16::from_be_bytes([hi, lo]));
+                    out.push(char::from_u32(code)?);
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    /// Decode a `DirectoryString` or `IA5String` value to UTF-8 text.
+    fn decode_asn1_string(any: spki::der::asn1::AnyRef<'_>) -> Option<String> {
+        use spki::der::{Tag, Tagged as _};
+        /// Octets per UTF-16 code unit in ASN.1 `BMPString` (X.690 §8.23.8).
+        const BMP_UNIT_BYTES: usize = 2;
+
+        let bytes = any.value();
+        match any.tag() {
+            Tag::Utf8String => core::str::from_utf8(bytes).ok().map(str::to_owned),
+            Tag::PrintableString | Tag::Ia5String => {
+                if !bytes.is_ascii() {
+                    return None;
+                }
+                core::str::from_utf8(bytes).ok().map(str::to_owned)
+            }
+            Tag::TeletexString => Some(bytes.iter().map(|&byte| char::from(byte)).collect()),
+            Tag::BmpString => {
+                let (chunks, remainder) = bytes.as_chunks::<BMP_UNIT_BYTES>();
+                if !remainder.is_empty() {
+                    return None;
+                }
+                let units: Vec<u16> = chunks.iter().copied().map(u16::from_be_bytes).collect();
+                String::from_utf16(&units).ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// RFC 5280 §7.1 / RFC 4518 string preparation for DN matching:
+    /// collapse whitespace runs to a single ASCII space, trim leading and
+    /// trailing whitespace (preserving an all-whitespace non-empty string
+    /// as a single space), and apply Unicode case folding.
+    fn normalize_dn_string(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut has_word = false;
+        for word in text.split_whitespace() {
+            if has_word {
+                out.push(' ');
+            }
+            for ch in word.chars().flat_map(char::to_lowercase) {
+                out.push(ch);
+            }
+            has_word = true;
+        }
+        if !has_word && !text.is_empty() {
+            out.push(' ');
+        }
+        out
+    }
 }
 
 /// Same as `find_extension` but also reports whether the
 /// extension carried `critical = TRUE`. Per RFC 5280 the
 /// `critical` BOOLEAN defaults to FALSE when absent.
+/// DER-encoded `BOOLEAN FALSE` content octet (X.690 sec.11.1).
+const DER_BOOLEAN_FALSE: u8 = 0x00;
+/// DER-encoded `BOOLEAN TRUE` content octet (X.690 sec.11.1).
+const DER_BOOLEAN_TRUE: u8 = 0xFF;
+
 #[must_use]
 pub(crate) fn find_extension_with_meta<'a>(
     extensions: &'a [u8],
@@ -702,25 +1178,48 @@ pub(crate) fn find_extension_with_meta<'a>(
     // Walk the SEQUENCE OF Extension with the vetted der reader.
     let mut reader = SliceReader::new(extensions).ok()?;
     while !reader.is_finished() {
-        let ext = AnyRef::from_der(reader.tlv_bytes().ok()?).ok()?;
+        let Ok(ext_bytes) = reader.tlv_bytes() else {
+            break;
+        };
+        let Ok(ext) = AnyRef::from_der(ext_bytes) else {
+            continue;
+        };
         if ext.tag() != Tag::Sequence {
             continue;
         }
         // Extension ::= SEQUENCE { extnID OID, critical BOOLEAN
         // DEFAULT FALSE, extnValue OCTET STRING }.
-        let mut fields = SliceReader::new(ext.value()).ok()?;
-        let oid = AnyRef::from_der(fields.tlv_bytes().ok()?).ok()?;
+        let Ok(mut fields) = SliceReader::new(ext.value()) else {
+            continue;
+        };
+        let Ok(oid_bytes) = fields.tlv_bytes() else {
+            continue;
+        };
+        let Ok(oid) = AnyRef::from_der(oid_bytes) else {
+            continue;
+        };
         if oid.tag() != Tag::ObjectIdentifier || oid.value() != oid_value.as_bytes() {
             continue;
         }
-        // Optional `critical BOOLEAN` -- absent encodes FALSE.
-        let mut next = AnyRef::from_der(fields.tlv_bytes().ok()?).ok()?;
+        // Optional `critical BOOLEAN` -- absent encodes FALSE; when
+        // present, X.690 sec.11.1 fixes DER encoding to
+        // `DER_BOOLEAN_FALSE` or `DER_BOOLEAN_TRUE`.
+        let Ok(mut next) = fields.tlv_bytes().and_then(AnyRef::from_der) else {
+            return None;
+        };
         let mut critical = false;
         if next.tag() == Tag::Boolean {
-            critical = next.value().first().is_some_and(|&b| b != 0);
-            next = AnyRef::from_der(fields.tlv_bytes().ok()?).ok()?;
+            critical = match next.value() {
+                [DER_BOOLEAN_FALSE] => false,
+                [DER_BOOLEAN_TRUE] => true,
+                _ => return None,
+            };
+            let Ok(val) = fields.tlv_bytes().and_then(AnyRef::from_der) else {
+                return None;
+            };
+            next = val;
         }
-        if next.tag() != Tag::OctetString {
+        if next.tag() != Tag::OctetString || !fields.is_finished() {
             return None;
         }
         return Some(ExtensionMeta {
@@ -852,6 +1351,27 @@ impl core::fmt::Display for VerifyError {
 }
 
 impl core::error::Error for VerifyError {}
+
+/// Why [`SpkiDer::verify_digest_signature`] accepted no signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DigestCheckError {
+    /// The check cannot run: the key is not of the algorithm's kind or
+    /// does not decode, or the digest is not the hash's length.
+    Refused,
+    /// The signature is not one the key made over the digest.
+    DoesNotVerify,
+}
+
+impl core::fmt::Display for DigestCheckError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Refused => write!(f, "digest signature check refused"),
+            Self::DoesNotVerify => write!(f, "digest signature does not verify"),
+        }
+    }
+}
+
+impl core::error::Error for DigestCheckError {}
 
 /// `RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent
 /// INTEGER }` (RFC 8017 A.1.1) as the two canonical big-endian
@@ -995,8 +1515,8 @@ pub struct TbsSignature<'a> {
 /// and basic-OCSP-response verification.
 ///
 /// # Errors
-/// [`VerifyError`] variants as listed; only RSA-PKCS1v15 SHA-256
-/// is implemented today.
+/// [`VerifyError`] variants as listed; implements RSASSA-PKCS1-v1_5 and
+/// ECDSA over SHA-256, SHA-384, and SHA-512.
 pub fn verify_tbs_signature(
     TbsSignature {
         tbs_der,
@@ -1046,7 +1566,7 @@ pub fn verify_tbs_signature(
                 Sha512::digest(tbs_der).to_vec()
             };
             let sig = Signature::<EcdsaDer>::new(signature_bits.as_bytes().to_vec());
-            verify_prehashed(&curve, &pubkey, &sig, &digest).map_err(VerifyError::Ecdsa)
+            verify_prehashed(curve, &pubkey, &sig, &digest).map_err(VerifyError::Ecdsa)
         }
         SignatureAlgorithm::Other => Err(VerifyError::Unsupported(alg)),
     }
@@ -1122,6 +1642,108 @@ impl<'a> SpkiDer<'a> {
         Sec1UncompressedPoint::from_bytes(self.subject_public_key.to_vec()).ok()
     }
 
+    /// Verify a signature made over an already-computed `digest` under a
+    /// strictly selected external signature profile.
+    ///
+    /// Used when a remote signer (such as a card or phone) signs a
+    /// precomputed digest on behalf of the host and the host checks the
+    /// returned signature against the signer's cached certificate before
+    /// handing it on.
+    ///
+    /// # Errors
+    /// [`DigestCheckError::Refused`] when the check cannot run (key kind
+    /// mismatch, undecodable key, or digest width mismatch).
+    /// [`DigestCheckError::DoesNotVerify`] when the signature was not made
+    /// by this key over `digest`.
+    pub fn verify_digest_signature(
+        self,
+        algorithm: MessageSignatureAlgorithm,
+        digest: &[u8],
+        signature: &[u8],
+    ) -> Result<(), DigestCheckError> {
+        use refineid_digest::{SHA256_LEN, SHA384_LEN, SHA512_LEN};
+
+        let digest_len = match algorithm {
+            MessageSignatureAlgorithm::RsaPkcs1Sha256
+            | MessageSignatureAlgorithm::RsaPssSha256
+            | MessageSignatureAlgorithm::EcdsaSha256Raw => SHA256_LEN,
+            MessageSignatureAlgorithm::RsaPkcs1Sha384
+            | MessageSignatureAlgorithm::EcdsaSha384Raw => SHA384_LEN,
+            MessageSignatureAlgorithm::RsaPkcs1Sha512
+            | MessageSignatureAlgorithm::EcdsaSha512Raw => SHA512_LEN,
+        };
+        if digest.len() != digest_len {
+            return Err(DigestCheckError::Refused);
+        }
+        let rsa_key = || extract_rsa_public_key(self.der).ok_or(DigestCheckError::Refused);
+        let rsa_outcome = |result: Result<(), RsaVerifyError>| {
+            result.map_err(|error| match error {
+                RsaVerifyError::BadModulus => DigestCheckError::Refused,
+                RsaVerifyError::BadDigest
+                | RsaVerifyError::BadDigestInfo
+                | RsaVerifyError::BadPadding
+                | RsaVerifyError::SignatureOutOfRange => DigestCheckError::DoesNotVerify,
+            })
+        };
+        match algorithm {
+            MessageSignatureAlgorithm::RsaPkcs1Sha256 => {
+                let digest: &[u8; SHA256_LEN] =
+                    digest.try_into().map_err(|_| DigestCheckError::Refused)?;
+                rsa_outcome(rsa_key()?.verify_pkcs1v15_sha256_digest(
+                    digest,
+                    &Signature::<RsaPkcs1Sha256>::new(signature.to_vec()),
+                ))
+            }
+            MessageSignatureAlgorithm::RsaPkcs1Sha384 => {
+                let digest: &[u8; SHA384_LEN] =
+                    digest.try_into().map_err(|_| DigestCheckError::Refused)?;
+                rsa_outcome(rsa_key()?.verify_pkcs1v15_sha384_digest(
+                    digest,
+                    &Signature::<RsaPkcs1Sha384>::new(signature.to_vec()),
+                ))
+            }
+            MessageSignatureAlgorithm::RsaPkcs1Sha512 => {
+                let digest: &[u8; SHA512_LEN] =
+                    digest.try_into().map_err(|_| DigestCheckError::Refused)?;
+                rsa_outcome(rsa_key()?.verify_pkcs1v15_sha512_digest(
+                    digest,
+                    &Signature::<RsaPkcs1Sha512>::new(signature.to_vec()),
+                ))
+            }
+            MessageSignatureAlgorithm::RsaPssSha256 => {
+                let key = extract_rsa_public_key(self.der)
+                    .or_else(|| extract_rsa_pss_public_key_with_absent_parameters(self.der))
+                    .ok_or(DigestCheckError::Refused)?;
+                rsa_outcome(key.verify_pss_sha256_digest(
+                    digest,
+                    &Signature::<RsaPssSha256>::new(signature.to_vec()),
+                ))
+            }
+            MessageSignatureAlgorithm::EcdsaSha256Raw
+            | MessageSignatureAlgorithm::EcdsaSha384Raw
+            | MessageSignatureAlgorithm::EcdsaSha512Raw => {
+                let (curve, public_key) =
+                    extract_ec_pubkey(self.der).ok_or(DigestCheckError::Refused)?;
+                if signature.len() != curve.raw_signature_len() {
+                    return Err(DigestCheckError::DoesNotVerify);
+                }
+                let signature = Signature::<EcdsaDer>::from_raw_concatenation(signature)
+                    .map_err(|_| DigestCheckError::DoesNotVerify)?;
+                verify_prehashed(curve, &public_key, &signature, digest).map_err(
+                    |error| match error {
+                        EcdsaError::BadModulus | EcdsaError::BadPublicKey => {
+                            DigestCheckError::Refused
+                        }
+                        EcdsaError::BadSignature
+                        | EcdsaError::NotInvertible
+                        | EcdsaError::SigOutOfRange
+                        | EcdsaError::VerifyFailed => DigestCheckError::DoesNotVerify,
+                    },
+                )
+            }
+        }
+    }
+
     /// Verify a message signature under a strictly selected external
     /// signature profile.
     ///
@@ -1195,7 +1817,7 @@ impl<'a> SpkiDer<'a> {
                 };
                 let signature = Signature::<EcdsaDer>::from_raw_concatenation(signature)
                     .map_err(VerifyError::Ecdsa)?;
-                verify_prehashed(&curve, &public_key, &signature, &digest)
+                verify_prehashed(curve, &public_key, &signature, &digest)
                     .map_err(VerifyError::Ecdsa)
             }
         }
@@ -1685,6 +2307,56 @@ pub struct BasicConstraints {
     pub present: bool,
 }
 
+/// Strictly parsed Extended Key Usage purpose profile (RFC 5280 §4.2.1.12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtendedKeyUsageMeta {
+    /// Whether the extension was marked critical.
+    pub critical: bool,
+    /// Whether `anyExtendedKeyUsage` (2.5.29.37.0) is present.
+    pub any: bool,
+    /// Whether `id-kp-serverAuth` (1.3.6.1.5.5.7.3.1) is present.
+    pub server_auth: bool,
+    /// Whether `id-kp-clientAuth` (1.3.6.1.5.5.7.3.2) is present.
+    pub client_auth: bool,
+    /// Whether `id-kp-codeSigning` (1.3.6.1.5.5.7.3.3) is present.
+    pub code_signing: bool,
+    /// Whether `id-kp-emailProtection` (1.3.6.1.5.5.7.3.4) is present.
+    pub email_protection: bool,
+    /// Whether `id-kp-timeStamping` (1.3.6.1.5.5.7.3.8) is present.
+    pub time_stamping: bool,
+    /// Whether `id-kp-OCSPSigning` (1.3.6.1.5.5.7.3.9) is present.
+    pub ocsp_signing: bool,
+    /// Whether Microsoft Document Signing (1.3.6.1.4.1.311.10.3.12) or Adobe Document Vault (1.2.840.113583.1.1.5) is present.
+    pub document_signing: bool,
+    /// Whether at least one other (unrecognized) purpose OID is present.
+    pub other_purposes_present: bool,
+}
+
+impl ExtendedKeyUsageMeta {
+    /// Whether this Extended Key Usage explicitly permits document signing:
+    /// `anyExtendedKeyUsage`, Microsoft Document Signing, Adobe Document Vault,
+    /// RFC 9336 Document Signing, or `id-kp-emailProtection` (CMS / S/MIME).
+    #[must_use]
+    pub fn permits_document_signing(&self) -> bool {
+        self.any || self.document_signing || self.email_protection
+    }
+
+    /// Whether this Extended Key Usage permits time stamping:
+    /// `anyExtendedKeyUsage` or `id-kp-timeStamping`.
+    #[must_use]
+    pub fn permits_time_stamping(&self) -> bool {
+        self.any || self.time_stamping
+    }
+
+    /// Whether this Extended Key Usage satisfies document signing policy:
+    /// When ExtendedKeyUsage is present, at least one recognized document-signing
+    /// purpose must be asserted (RFC 5280 §4.2.1.12, EN 319 412-2 §4.3.1).
+    #[must_use]
+    pub fn fit_for_document_signing(&self) -> bool {
+        self.permits_document_signing()
+    }
+}
+
 /// Strictly parsed certificate-extension facts needed by path construction.
 ///
 /// This is intentionally narrower than a general X.509 extension model. It
@@ -1703,6 +2375,8 @@ pub struct PathExtensionProfile {
     pub extended_key_usage_present: bool,
     /// Whether the strict Extended Key Usage contains `id-kp-OCSPSigning`.
     pub ocsp_signing_extended_key_usage: bool,
+    /// Extended Key Usage metadata with its critical flag and parsed purposes, when present.
+    pub extended_key_usage: Option<ExtendedKeyUsageMeta>,
     /// Whether an exact, non-critical `id-pkix-ocsp-nocheck` is present.
     pub ocsp_no_check_present: bool,
     /// Whether Name Constraints is present. The path builder currently rejects
@@ -1760,6 +2434,7 @@ pub fn path_extension_profile(
         key_usage: None,
         extended_key_usage_present: false,
         ocsp_signing_extended_key_usage: false,
+        extended_key_usage: None,
         ocsp_no_check_present: false,
         name_constraints_present: false,
     };
@@ -1822,8 +2497,10 @@ pub fn path_extension_profile(
         } else if oid == known::KEY_USAGE {
             profile.key_usage = Some(parse_path_key_usage(value.value(), critical)?);
         } else if oid == known::EXT_KEY_USAGE {
-            profile.ocsp_signing_extended_key_usage = parse_path_extended_key_usage(value.value())?;
+            let eku = parse_path_extended_key_usage(value.value(), critical)?;
+            profile.ocsp_signing_extended_key_usage = eku.ocsp_signing;
             profile.extended_key_usage_present = true;
+            profile.extended_key_usage = Some(eku);
         } else if oid == known::NAME_CONSTRAINTS {
             profile.name_constraints_present = true;
         } else if oid == known::OCSP_NO_CHECK {
@@ -1981,9 +2658,24 @@ fn parse_path_key_usage(value: &[u8], critical: bool) -> Result<KeyUsageMeta, Pa
     })
 }
 
-fn parse_path_extended_key_usage(value: &[u8]) -> Result<bool, PathExtensionError> {
+fn parse_path_extended_key_usage(
+    value: &[u8],
+    critical: bool,
+) -> Result<ExtendedKeyUsageMeta, PathExtensionError> {
     let outer = exact_path_extension_tlv::<Sequence>(value, "Extended Key Usage")?;
     let mut seen = Vec::new();
+    let mut meta = ExtendedKeyUsageMeta {
+        critical,
+        any: false,
+        server_auth: false,
+        client_auth: false,
+        code_signing: false,
+        email_protection: false,
+        time_stamping: false,
+        ocsp_signing: false,
+        document_signing: false,
+        other_purposes_present: false,
+    };
     for purpose in outer.iter_children() {
         let purpose = purpose
             .map_err(|_ignored| PathExtensionError::Malformed("Extended Key Usage entry"))?
@@ -1997,11 +2689,33 @@ fn parse_path_extended_key_usage(value: &[u8]) -> Result<bool, PathExtensionErro
             ));
         }
         seen.push(purpose);
+        if purpose == known::ANY_EXTENDED_KEY_USAGE {
+            meta.any = true;
+        } else if purpose == known::KP_SERVER_AUTH {
+            meta.server_auth = true;
+        } else if purpose == known::KP_CLIENT_AUTH {
+            meta.client_auth = true;
+        } else if purpose == known::KP_CODE_SIGNING {
+            meta.code_signing = true;
+        } else if purpose == known::KP_EMAIL_PROTECTION {
+            meta.email_protection = true;
+        } else if purpose == known::KP_TIME_STAMPING {
+            meta.time_stamping = true;
+        } else if purpose == known::KP_OCSP_SIGNING {
+            meta.ocsp_signing = true;
+        } else if purpose == known::KP_DOCUMENT_SIGNING
+            || purpose == known::KP_ADOBE_AUTHENTIC_DOCUMENTS
+            || purpose == known::KP_RFC9336_DOCUMENT_SIGNING
+        {
+            meta.document_signing = true;
+        } else {
+            meta.other_purposes_present = true;
+        }
     }
     if seen.is_empty() {
         return Err(PathExtensionError::Malformed("Extended Key Usage is empty"));
     }
-    Ok(seen.contains(&known::KP_OCSP_SIGNING))
+    Ok(meta)
 }
 
 fn parse_path_ocsp_no_check(value: &[u8], critical: bool) -> Result<(), PathExtensionError> {
@@ -2096,6 +2810,9 @@ impl X509Helpers {
             v if v == OID_KP_EMAIL_PROTECTION => "emailProtection",
             v if v == OID_KP_TIME_STAMPING => "timeStamping",
             v if v == OID_KP_OCSP_SIGNING => "ocspSigning",
+            v if v == OID_ANY_EXTENDED_KEY_USAGE => "anyExtendedKeyUsage",
+            v if v == OID_KP_DOCUMENT_SIGNING => "documentSigning",
+            v if v == OID_KP_ADOBE_AUTHENTIC_DOCUMENTS => "adobeAuthenticDocuments",
             _ => "",
         };
         if name.is_empty() {
@@ -2232,6 +2949,118 @@ mod tests {
             error,
             super::PathExtensionError::Malformed("Basic Constraints pathLen without cA")
         );
+    }
+
+    #[test]
+    fn extracts_subject_and_authority_key_identifiers() {
+        use crate::oid::known;
+        use crate::testkit::{self, CertificateSpec, TestCurve, TestKey};
+
+        const SKI_BYTES: &[u8] = &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        const AKI_BYTES: &[u8] = &[0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8];
+        const FIRST_DAY: u8 = 1;
+        const LAST_DAY: u8 = 28;
+        const SERIAL_WITH_IDS: u8 = 7;
+        const SERIAL_WITHOUT_IDS: u8 = 8;
+
+        let key = TestKey::derive(TestCurve::P256, b"cms-x509-ski-aki");
+        let ski_ext = testkit::extension(
+            known::SUBJECT_KEY_IDENTIFIER,
+            false,
+            &testkit::tlv(testkit::OCTET_STRING, SKI_BYTES),
+        );
+        let aki_ext = testkit::extension(
+            known::AUTHORITY_KEY_IDENTIFIER,
+            false,
+            &testkit::tlv(
+                testkit::SEQUENCE,
+                testkit::tlv(testkit::CONTEXT_0_PRIMITIVE, AKI_BYTES),
+            ),
+        );
+        let with_ids_der = testkit::certificate(
+            &CertificateSpec {
+                serial: SERIAL_WITH_IDS,
+                subject: "SKI AKI Test",
+                issuer: "SKI AKI Test",
+                not_before: testkit::day(FIRST_DAY),
+                not_after: testkit::day(LAST_DAY),
+                extensions: vec![ski_ext, aki_ext],
+            },
+            &key,
+            &key,
+        );
+        let with_ids = Certificate::from_der(&with_ids_der).expect("valid cert");
+        assert_eq!(with_ids.subject_key_identifier(), Some(SKI_BYTES));
+        assert_eq!(with_ids.authority_key_identifier_key_id(), Some(AKI_BYTES));
+
+        let without_ids_der = testkit::certificate(
+            &CertificateSpec {
+                serial: SERIAL_WITHOUT_IDS,
+                subject: "No Key IDs",
+                issuer: "No Key IDs",
+                not_before: testkit::day(FIRST_DAY),
+                not_after: testkit::day(LAST_DAY),
+                extensions: Vec::new(),
+            },
+            &key,
+            &key,
+        );
+        let without_ids = Certificate::from_der(&without_ids_der).expect("valid cert");
+        assert_eq!(without_ids.subject_key_identifier(), None);
+        assert_eq!(without_ids.authority_key_identifier_key_id(), None);
+    }
+
+    #[test]
+    fn name_semantic_equality_handles_reencoded_strings_whitespace_case_and_rdn_sets() {
+        use super::Name;
+        use crate::oid::known;
+        use crate::testkit;
+
+        let utf8_dn = testkit::name_of(&[
+            (known::COUNTRY_NAME, testkit::PRINTABLE_STRING, "FI"),
+            (known::COMMON_NAME, testkit::UTF8_STRING, "Example   CA"),
+        ]);
+        let printable_dn = testkit::name_of(&[
+            (known::COUNTRY_NAME, testkit::PRINTABLE_STRING, "fi"),
+            (
+                known::COMMON_NAME,
+                testkit::PRINTABLE_STRING,
+                "  example ca ",
+            ),
+        ]);
+        let lhs = Name::try_from(utf8_dn.as_slice()).expect("valid UTF8 DN");
+        let rhs = Name::try_from(printable_dn.as_slice()).expect("valid PrintableString DN");
+        assert!(lhs != rhs, "raw DER differs");
+        assert!(lhs.semantically_eq(rhs), "semantically equal per RFC 5280");
+
+        // Reordered multi-valued RDN (SET OF AttributeTypeAndValue) matches.
+        let mut atv_c = testkit::tlv(testkit::OBJECT_IDENTIFIER, known::COUNTRY_NAME.as_bytes());
+        atv_c.extend_from_slice(&testkit::tlv(testkit::PRINTABLE_STRING, b"FI"));
+        let atv_c = testkit::tlv(testkit::SEQUENCE, atv_c);
+
+        let mut atv_cn = testkit::tlv(testkit::OBJECT_IDENTIFIER, known::COMMON_NAME.as_bytes());
+        atv_cn.extend_from_slice(&testkit::tlv(testkit::UTF8_STRING, b"Multi RDN"));
+        let atv_cn = testkit::tlv(testkit::SEQUENCE, atv_cn);
+
+        let mut set_ab = atv_c.clone();
+        set_ab.extend_from_slice(&atv_cn);
+        let dn_ab = testkit::tlv(testkit::SEQUENCE, testkit::tlv(testkit::SET, set_ab));
+
+        let mut set_ba = atv_cn;
+        set_ba.extend_from_slice(&atv_c);
+        let dn_ba = testkit::tlv(testkit::SEQUENCE, testkit::tlv(testkit::SET, set_ba));
+
+        let name_ab = Name::try_from(dn_ab.as_slice()).expect("valid multi-RDN");
+        let name_ba = Name::try_from(dn_ba.as_slice()).expect("valid reordered multi-RDN");
+        assert!(name_ab.semantically_eq(name_ba));
+
+        // Different RDN sequence order must NOT match.
+        let reversed_seq = testkit::name_of(&[
+            (known::COMMON_NAME, testkit::UTF8_STRING, "Example CA"),
+            (known::COUNTRY_NAME, testkit::PRINTABLE_STRING, "FI"),
+        ]);
+        let reversed = Name::try_from(reversed_seq.as_slice()).expect("valid reversed DN");
+        assert!(!lhs.semantically_eq(reversed));
     }
 
     /// Fixture TLV input for DER test builders.
@@ -2747,6 +3576,456 @@ mod tests {
         assert_eq!(
             Certificate::from_der(&octet_string).map(|_parsed| ()),
             Err(X509Error::UnexpectedStructure("serialNumber not INTEGER"))
+        );
+    }
+
+    #[test]
+    fn certificate_rejects_trailing_outer_fields() {
+        use crate::testkit;
+
+        let (key, tbs) = strictness_fixture();
+        let mut body = tbs.clone();
+        body.extend_from_slice(&key.algorithm_identifier());
+        body.extend_from_slice(&testkit::bit_string(&key.sign(&tbs)));
+        body.extend_from_slice(&testkit::tlv(testkit::NULL, []));
+        let with_trailing = testkit::tlv(testkit::SEQUENCE, body);
+        assert_eq!(
+            Certificate::from_der(&with_trailing).map(|_parsed| ()),
+            Err(X509Error::UnexpectedStructure(
+                "Certificate trailing fields"
+            ))
+        );
+    }
+
+    #[test]
+    fn certificate_signature_algorithm_validates_sequence_oid_and_arity() {
+        use crate::oid::known;
+        use crate::testkit;
+
+        /// Serial value octet of the fixture certificate.
+        const SERIAL: u8 = 9;
+        /// First validity day.
+        const FIRST_DAY: u8 = 1;
+        /// Last validity day.
+        const LAST_DAY: u8 = 28;
+
+        let (key, _tbs) = strictness_fixture();
+        let cert_with_sig_alg = |sig_alg: &[u8]| {
+            let mut tbs = testkit::tlv(
+                testkit::CONTEXT_0,
+                testkit::tlv(testkit::INTEGER, [testkit::X509_VERSION_3]),
+            );
+            tbs.extend_from_slice(&testkit::tlv(testkit::INTEGER, [SERIAL]));
+            tbs.extend_from_slice(sig_alg);
+            tbs.extend_from_slice(&testkit::name("SigAlg Test"));
+            let mut validity = testkit::utc_time(testkit::day(FIRST_DAY));
+            validity.extend_from_slice(&testkit::utc_time(testkit::day(LAST_DAY)));
+            tbs.extend_from_slice(&testkit::tlv(testkit::SEQUENCE, validity));
+            tbs.extend_from_slice(&testkit::name("SigAlg Test"));
+            tbs.extend_from_slice(&key.spki());
+            let tbs_seq = testkit::tlv(testkit::SEQUENCE, tbs);
+            let mut cert_body = tbs_seq.clone();
+            cert_body.extend_from_slice(sig_alg);
+            cert_body.extend_from_slice(&testkit::bit_string(&key.sign(&tbs_seq)));
+            testkit::tlv(testkit::SEQUENCE, cert_body)
+        };
+
+        let non_sequence = testkit::tlv(
+            testkit::OCTET_STRING,
+            testkit::tlv(
+                testkit::OBJECT_IDENTIFIER,
+                known::ECDSA_WITH_SHA256.as_bytes(),
+            ),
+        );
+        assert_eq!(
+            Certificate::from_der(&cert_with_sig_alg(&non_sequence)).map(|_parsed| ()),
+            Err(X509Error::UnexpectedStructure(
+                "signatureAlgorithm not SEQUENCE"
+            ))
+        );
+
+        let non_oid = testkit::tlv(
+            testkit::SEQUENCE,
+            testkit::tlv(testkit::OCTET_STRING, known::ECDSA_WITH_SHA256.as_bytes()),
+        );
+        assert_eq!(
+            Certificate::from_der(&cert_with_sig_alg(&non_oid)).map(|_parsed| ()),
+            Err(X509Error::UnexpectedStructure(
+                "signatureAlgorithm OID not OBJECT IDENTIFIER"
+            ))
+        );
+
+        let mut with_null_param_body = testkit::tlv(
+            testkit::OBJECT_IDENTIFIER,
+            known::SHA256_WITH_RSA.as_bytes(),
+        );
+        with_null_param_body.extend_from_slice(&testkit::tlv(testkit::NULL, []));
+        let with_null_param = testkit::tlv(testkit::SEQUENCE, &with_null_param_body);
+        Certificate::from_der(&cert_with_sig_alg(&with_null_param))
+            .expect("single optional parameter parses");
+
+        let mut extra_field_body = with_null_param_body;
+        extra_field_body.extend_from_slice(&testkit::tlv(testkit::NULL, []));
+        let extra_field = testkit::tlv(testkit::SEQUENCE, extra_field_body);
+        assert_eq!(
+            Certificate::from_der(&cert_with_sig_alg(&extra_field)).map(|_parsed| ()),
+            Err(X509Error::UnexpectedStructure(
+                "signatureAlgorithm trailing fields"
+            ))
+        );
+    }
+
+    #[test]
+    fn certificate_issuer_and_subject_must_be_sequences() {
+        use crate::testkit;
+
+        /// Serial value octet of the fixture certificate.
+        const SERIAL: u8 = 11;
+        /// First validity day.
+        const FIRST_DAY: u8 = 1;
+        /// Last validity day.
+        const LAST_DAY: u8 = 28;
+
+        let (key, _tbs) = strictness_fixture();
+        let cert_with_names = |issuer: &[u8], subject: &[u8]| {
+            let mut tbs = testkit::tlv(
+                testkit::CONTEXT_0,
+                testkit::tlv(testkit::INTEGER, [testkit::X509_VERSION_3]),
+            );
+            tbs.extend_from_slice(&testkit::tlv(testkit::INTEGER, [SERIAL]));
+            tbs.extend_from_slice(&key.algorithm_identifier());
+            tbs.extend_from_slice(issuer);
+            let mut validity = testkit::utc_time(testkit::day(FIRST_DAY));
+            validity.extend_from_slice(&testkit::utc_time(testkit::day(LAST_DAY)));
+            tbs.extend_from_slice(&testkit::tlv(testkit::SEQUENCE, validity));
+            tbs.extend_from_slice(subject);
+            tbs.extend_from_slice(&key.spki());
+            testkit::signed(&testkit::tlv(testkit::SEQUENCE, tbs), &key)
+        };
+
+        let valid_name = testkit::name("Valid Name");
+        let bad_name = testkit::tlv(testkit::OCTET_STRING, b"Not a SEQUENCE");
+
+        assert_eq!(
+            Certificate::from_der(&cert_with_names(&bad_name, &valid_name)).map(|_parsed| ()),
+            Err(X509Error::UnexpectedStructure("Name not SEQUENCE"))
+        );
+        assert_eq!(
+            Certificate::from_der(&cert_with_names(&valid_name, &bad_name)).map(|_parsed| ()),
+            Err(X509Error::UnexpectedStructure("Name not SEQUENCE"))
+        );
+    }
+
+    #[test]
+    fn certificate_tbs_version_and_trailing_fields_are_validated() {
+        use crate::testkit;
+
+        /// Serial value octet of the fixture certificate.
+        const SERIAL: u8 = 13;
+        /// First validity day.
+        const FIRST_DAY: u8 = 1;
+        /// Last validity day.
+        const LAST_DAY: u8 = 28;
+
+        let (key, _tbs) = strictness_fixture();
+        let cert_with_version_and_tail = |version_tlv: &[u8], tail: &[u8]| {
+            let mut tbs = version_tlv.to_vec();
+            tbs.extend_from_slice(&testkit::tlv(testkit::INTEGER, [SERIAL]));
+            tbs.extend_from_slice(&key.algorithm_identifier());
+            tbs.extend_from_slice(&testkit::name("Tail Test"));
+            let mut validity = testkit::utc_time(testkit::day(FIRST_DAY));
+            validity.extend_from_slice(&testkit::utc_time(testkit::day(LAST_DAY)));
+            tbs.extend_from_slice(&testkit::tlv(testkit::SEQUENCE, validity));
+            tbs.extend_from_slice(&testkit::name("Tail Test"));
+            tbs.extend_from_slice(&key.spki());
+            tbs.extend_from_slice(tail);
+            testkit::signed(&testkit::tlv(testkit::SEQUENCE, tbs), &key)
+        };
+
+        let v3 = testkit::tlv(
+            testkit::CONTEXT_0,
+            testkit::tlv(testkit::INTEGER, [testkit::X509_VERSION_3]),
+        );
+        let bad_version = testkit::tlv(
+            testkit::CONTEXT_0,
+            testkit::tlv(testkit::OCTET_STRING, [testkit::X509_VERSION_3]),
+        );
+        assert_eq!(
+            Certificate::from_der(&cert_with_version_and_tail(&bad_version, &[])).map(|_parsed| ()),
+            Err(X509Error::UnexpectedStructure("TBS version"))
+        );
+
+        let issuer_uid = testkit::tlv(
+            testkit::CONTEXT_1_PRIMITIVE,
+            [testkit::NO_UNUSED_BITS, b'I'],
+        );
+        let subject_uid = testkit::tlv(
+            testkit::CONTEXT_2_PRIMITIVE,
+            [testkit::NO_UNUSED_BITS, b'S'],
+        );
+        let ext_inner = testkit::ca_basic_constraints();
+        let ext_wrapped = testkit::tlv(
+            testkit::CONTEXT_3,
+            testkit::tlv(testkit::SEQUENCE, &ext_inner),
+        );
+
+        let mut valid_tail = issuer_uid.clone();
+        valid_tail.extend_from_slice(&subject_uid);
+        valid_tail.extend_from_slice(&ext_wrapped);
+        let parsed_cert = cert_with_version_and_tail(&v3, &valid_tail);
+        let parsed =
+            Certificate::from_der(&parsed_cert).expect("ordered unique IDs and extensions parse");
+        assert_eq!(parsed.extensions, Some(ext_inner.as_slice()));
+
+        let non_seq_ext = testkit::tlv(
+            testkit::CONTEXT_3,
+            testkit::tlv(testkit::OCTET_STRING, &ext_inner),
+        );
+        assert_eq!(
+            Certificate::from_der(&cert_with_version_and_tail(&v3, &non_seq_ext)).map(|_parsed| ()),
+            Err(X509Error::UnexpectedStructure("extensions not SEQUENCE"))
+        );
+
+        let mut dup_ext = ext_wrapped.clone();
+        dup_ext.extend_from_slice(&ext_wrapped);
+        assert_eq!(
+            Certificate::from_der(&cert_with_version_and_tail(&v3, &dup_ext)).map(|_parsed| ()),
+            Err(X509Error::UnexpectedStructure("TBS trailing field"))
+        );
+
+        let mut reversed_uids = subject_uid;
+        reversed_uids.extend_from_slice(&issuer_uid);
+        assert_eq!(
+            Certificate::from_der(&cert_with_version_and_tail(&v3, &reversed_uids))
+                .map(|_parsed| ()),
+            Err(X509Error::UnexpectedStructure("TBS trailing field"))
+        );
+
+        /// Out-of-range X.509 version integer (`v3` is encoded as `2`).
+        const OUT_OF_RANGE_VERSION: u8 = 3;
+        /// Non-zero unused-bits count for testing X.690 §11.2.1 padding.
+        const ONE_UNUSED_BIT: u8 = 1;
+        /// Final octet with the single unused trailing bit set (`1`).
+        const UNCLEARED_LOW_BIT: u8 = 1;
+
+        let out_of_range_version = testkit::tlv(
+            testkit::CONTEXT_0,
+            testkit::tlv(testkit::INTEGER, [OUT_OF_RANGE_VERSION]),
+        );
+        assert_eq!(
+            Certificate::from_der(&cert_with_version_and_tail(&out_of_range_version, &[]))
+                .map(|_parsed| ()),
+            Err(X509Error::UnexpectedStructure("TBS version"))
+        );
+
+        assert_eq!(
+            Certificate::from_der(&cert_with_version_and_tail(&[], &ext_wrapped)).map(|_parsed| ()),
+            Err(X509Error::UnexpectedStructure("TBS trailing field"))
+        );
+
+        let empty_ext = testkit::tlv(testkit::CONTEXT_3, testkit::tlv(testkit::SEQUENCE, []));
+        assert_eq!(
+            Certificate::from_der(&cert_with_version_and_tail(&v3, &empty_ext)).map(|_parsed| ()),
+            Err(X509Error::UnexpectedStructure("empty extensions"))
+        );
+
+        let unpadded_uid = testkit::tlv(
+            testkit::CONTEXT_1_PRIMITIVE,
+            [ONE_UNUSED_BIT, UNCLEARED_LOW_BIT],
+        );
+        assert_eq!(
+            Certificate::from_der(&cert_with_version_and_tail(&v3, &unpadded_uid))
+                .map(|_parsed| ()),
+            Err(X509Error::UnexpectedStructure("issuerUniqueID"))
+        );
+
+        let empty_uid = testkit::tlv(testkit::CONTEXT_1_PRIMITIVE, []);
+        assert_eq!(
+            Certificate::from_der(&cert_with_version_and_tail(&v3, &empty_uid)).map(|_parsed| ()),
+            Err(X509Error::UnexpectedStructure("issuerUniqueID"))
+        );
+
+        let unknown_tail = testkit::tlv(testkit::NULL, []);
+        assert_eq!(
+            Certificate::from_der(&cert_with_version_and_tail(&v3, &unknown_tail))
+                .map(|_parsed| ()),
+            Err(X509Error::UnexpectedStructure("TBS trailing field"))
+        );
+    }
+
+    #[test]
+    fn name_extracts_citizen_and_organization_subject_attributes() {
+        use super::{Name, Oid, known};
+        use spki::der::asn1::{ObjectIdentifier, Utf8StringRef};
+        use spki::der::{Encode as _, Header, Length, Tag};
+
+        fn der_tlv(tag: Tag, value: &[u8]) -> Vec<u8> {
+            let len = Length::try_from(value.len()).expect("fixture length fits in DER Length");
+            let mut out = Header::new(tag, len).to_der().expect("header encodes");
+            out.extend_from_slice(value);
+            out
+        }
+
+        fn utf8_rdn(oid: Oid<'_>, value: &str) -> Vec<u8> {
+            let mut atv_body = ObjectIdentifier::from_bytes(oid.as_bytes())
+                .expect("fixture OID is valid")
+                .to_der()
+                .expect("OID encodes");
+            atv_body.extend(
+                Utf8StringRef::new(value)
+                    .expect("fixture value is UTF-8")
+                    .to_der()
+                    .expect("UTF8String encodes"),
+            );
+            der_tlv(Tag::Set, &der_tlv(Tag::Sequence, &atv_body))
+        }
+
+        fn bmp_rdn(oid: Oid<'_>, value: &str) -> Vec<u8> {
+            let mut atv_body = ObjectIdentifier::from_bytes(oid.as_bytes())
+                .expect("fixture OID is valid")
+                .to_der()
+                .expect("OID encodes");
+            let mut bmp_bytes = Vec::new();
+            for unit in value.encode_utf16() {
+                bmp_bytes.extend_from_slice(&unit.to_be_bytes());
+            }
+            atv_body.extend(der_tlv(Tag::BmpString, &bmp_bytes));
+            der_tlv(Tag::Set, &der_tlv(Tag::Sequence, &atv_body))
+        }
+
+        let org_dn = der_tlv(
+            Tag::Sequence,
+            &[
+                utf8_rdn(known::COUNTRY_NAME, "FI"),
+                utf8_rdn(known::ORGANIZATION_NAME, "Testiorganisaatio Oy"),
+                utf8_rdn(known::GIVEN_NAME, "Denis Emil"),
+                utf8_rdn(known::SURNAME, "Juutilainen"),
+                utf8_rdn(known::SERIAL_NUMBER, "99905322A"),
+                utf8_rdn(known::COMMON_NAME, "Juutilainen Denis 99905322A"),
+            ]
+            .concat(),
+        );
+        let org_name = Name::try_from(org_dn.as_slice()).expect("org Name parses");
+        assert_eq!(
+            org_name.organization_name().as_deref(),
+            Some("Testiorganisaatio Oy")
+        );
+        assert_eq!(
+            org_name.common_name().as_deref(),
+            Some("Juutilainen Denis 99905322A")
+        );
+        assert_eq!(org_name.surname().as_deref(), Some("Juutilainen"));
+        assert_eq!(org_name.given_names().first.as_deref(), Some("Denis"));
+        assert_eq!(org_name.given_names().second.as_deref(), Some("Emil"));
+        assert_eq!(org_name.peuin().as_deref(), Some("99905322A"));
+        assert_eq!(
+            org_name.subject_identity().holder_line(),
+            "Juutilainen Denis Emil, Testiorganisaatio Oy"
+        );
+
+        let citizen_dn = der_tlv(
+            Tag::Sequence,
+            &[
+                utf8_rdn(known::COUNTRY_NAME, "FI"),
+                bmp_rdn(known::SURNAME, "MEIKALAINEN"),
+                utf8_rdn(known::COMMON_NAME, ""),
+            ]
+            .concat(),
+        );
+        let citizen_name = Name::try_from(citizen_dn.as_slice()).expect("citizen Name parses");
+        assert_eq!(citizen_name.organization_name(), None);
+        assert_eq!(citizen_name.surname().as_deref(), Some("MEIKALAINEN"));
+        assert_eq!(citizen_name.common_name(), None);
+
+        // Reject control characters in PrintableString and UTF-16 surrogate
+        // pairs in BMPString (UCS-2 forbids surrogate code points).
+        /// UTF-16 high/low surrogate pair for U+1F600 encoded big-endian.
+        const BMP_SURROGATE_PAIR: &[u8] = &[0xD8, 0x3D, 0xDE, 0x00];
+        let mut printable_ctl_atv = ObjectIdentifier::from_bytes(known::COMMON_NAME.as_bytes())
+            .expect("CN OID is valid")
+            .to_der()
+            .expect("OID encodes");
+        printable_ctl_atv.extend(der_tlv(Tag::PrintableString, b"Line1\nLine2"));
+        let mut surrogate_bmp_atv = ObjectIdentifier::from_bytes(known::SURNAME.as_bytes())
+            .expect("surname OID is valid")
+            .to_der()
+            .expect("OID encodes");
+        surrogate_bmp_atv.extend(der_tlv(Tag::BmpString, BMP_SURROGATE_PAIR));
+        let rejected_dn = der_tlv(
+            Tag::Sequence,
+            &[
+                der_tlv(Tag::Set, &der_tlv(Tag::Sequence, &printable_ctl_atv)),
+                der_tlv(Tag::Set, &der_tlv(Tag::Sequence, &surrogate_bmp_atv)),
+            ]
+            .concat(),
+        );
+        let rejected_name = Name::try_from(rejected_dn.as_slice()).expect("rejected Name parses");
+        assert_eq!(rejected_name.common_name(), None);
+        assert_eq!(rejected_name.surname(), None);
+    }
+
+    #[test]
+    fn find_extension_with_meta_skips_malformed_siblings_and_rejects_malformed_match() {
+        use super::{DER_BOOLEAN_FALSE, DER_BOOLEAN_TRUE, OID_KEY_USAGE, find_extension_with_meta};
+
+        const DER_TAG_BOOLEAN: u8 = 0x01;
+        const DER_TAG_OCTET_STRING: u8 = 0x04;
+        const DER_TAG_NULL: u8 = 0x05;
+        const DER_TAG_OID: u8 = 0x06;
+        const DER_TAG_SEQUENCE: u8 = 0x30;
+        const TRUNCATED_OID_LEN: u8 = 5;
+        const TRUNCATED_INNER_TLV: &[u8] = &[DER_TAG_OID, TRUNCATED_OID_LEN];
+        const NON_DER_BOOLEAN: &[u8] = &[0x01];
+        const OVERLONG_BOOLEAN: &[u8] = &[0x00, 0x00];
+        const SAMPLE_VALUE: &[u8] = &[0x03, 0x02, 0x07, 0x80];
+
+        let der_tlv =
+            |tag: u8, value: &[u8]| -> Vec<u8> { refineid_ber::tlv(tag, value).expect("test TLV") };
+        let build_ext = |critical: Option<&[u8]>, trailing: Option<&[u8]>| -> Vec<u8> {
+            let mut body = der_tlv(DER_TAG_OID, OID_KEY_USAGE.as_bytes());
+            if let Some(flag) = critical {
+                body.extend_from_slice(&der_tlv(DER_TAG_BOOLEAN, flag));
+            }
+            body.extend_from_slice(&der_tlv(DER_TAG_OCTET_STRING, SAMPLE_VALUE));
+            if let Some(extra) = trailing {
+                body.extend_from_slice(extra);
+            }
+            der_tlv(DER_TAG_SEQUENCE, &body)
+        };
+
+        // Empty and malformed siblings preceding the target OID are skipped.
+        let mut with_siblings = der_tlv(DER_TAG_SEQUENCE, &[]);
+        with_siblings.extend_from_slice(&der_tlv(DER_TAG_SEQUENCE, TRUNCATED_INNER_TLV));
+        with_siblings.extend_from_slice(&build_ext(Some(&[DER_BOOLEAN_TRUE]), None));
+        let found = find_extension_with_meta(&with_siblings, OID_KEY_USAGE)
+            .expect("target extension found after malformed siblings");
+        assert!(found.critical);
+        assert_eq!(found.value, SAMPLE_VALUE);
+
+        // Explicit DER FALSE decodes as non-critical.
+        let explicit_false = build_ext(Some(&[DER_BOOLEAN_FALSE]), None);
+        let found_false = find_extension_with_meta(&explicit_false, OID_KEY_USAGE)
+            .expect("explicit DER FALSE parses");
+        assert!(!found_false.critical);
+        assert_eq!(found_false.value, SAMPLE_VALUE);
+
+        // Non-DER BOOLEAN payloads fail closed.
+        for bad_bool in [NON_DER_BOOLEAN, OVERLONG_BOOLEAN, &[][..]] {
+            let malformed = build_ext(Some(bad_bool), None);
+            assert!(
+                find_extension_with_meta(&malformed, OID_KEY_USAGE).is_none(),
+                "non-DER critical BOOLEAN must be rejected"
+            );
+        }
+
+        // Trailing TLV inside matched Extension fails closed without falling
+        // through to a subsequent valid duplicate extension.
+        let trailing_null = der_tlv(DER_TAG_NULL, &[]);
+        let mut dup_stream = build_ext(Some(&[DER_BOOLEAN_TRUE]), Some(&trailing_null));
+        dup_stream.extend_from_slice(&build_ext(None, None));
+        assert!(
+            find_extension_with_meta(&dup_stream, OID_KEY_USAGE).is_none(),
+            "trailing TLV inside matched extension must fail closed"
         );
     }
 }

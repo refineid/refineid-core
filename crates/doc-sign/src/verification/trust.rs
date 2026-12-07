@@ -44,13 +44,17 @@
 //! - RFC 5280 sec.5: a CRL counts only when the issuer signed it
 //!   ([`VerifiedCrl::verify`]).
 
-use crate::crl::{CrlReason, OwnedCrl, VerifiedCrl};
-use crate::ocsp::{CertStatus, OcspResponseStatus, OwnedOcspResponse, VerifiedOcspResponse};
+use crate::crl::{Crl, CrlReason, OwnedCrl, VerifiedCrl};
+use crate::ocsp::{
+    CertStatus, OcspResponseStatus, OwnedOcspResponse, ResponderId, ResponderKeyHash,
+    VerifiedOcspResponse,
+};
 use crate::revocation::{RevocationStatus, check_against_crl};
 use crate::validation::ValidationMaterial;
+use crate::x509_ext::CertificateExt as _;
 use refineid_cms::x509::{Certificate, DateTime, OwnedCert, path_extension_profile};
 use refineid_digest::{SHA256_LEN, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Most certificates searched above the signer before a path is
 /// abandoned. RFC 5280 sets no bound; a FINEID path is signer,
@@ -640,7 +644,8 @@ impl MaterialPool {
                 view.raw_der != child.raw_der
                     && view.subject == child.issuer
                     && (step.anchors.is_anchor(view, step.role, step.at)
-                        || (valid_at(view, step.at) && may_issue(view, step.intermediates_below)))
+                        || (valid_at(view, step.at)
+                            && may_issue(view, step.role, step.intermediates_below)))
                     && budget.spend()
                     && child.verify_signed_by(view).is_ok()
             })
@@ -727,34 +732,60 @@ impl MaterialPool {
     /// The revocation status of `certificate` from every verified OCSP
     /// answer and every CRL `issuer` signed, weighed together: revoked
     /// when any says so, else good when any accepted answer says so.
+    ///
+    /// Every signature verification is paid from `budget`; past it the
+    /// remaining answers are no answers. Pooled response signers come
+    /// from `index`.
     fn revocation_of(
         &self,
         certificate: Certificate<'_>,
         issuer: Certificate<'_>,
         when: When,
+        budget: &mut RevocationBudget,
+        index: &ResponderIndex<'_>,
     ) -> Revocation {
-        let ocsp = self
-            .ocsp_responses
-            .iter()
-            .filter_map(|response| self.ocsp_answer(response, certificate, issuer, when));
-        let crl = self
-            .crls
-            .iter()
-            .filter_map(|crl| crl_answer(crl, certificate, issuer, when));
-        strongest(ocsp.chain(crl))
+        let mut answers = Vec::new();
+        for response in &self.ocsp_responses {
+            if budget.is_spent() {
+                break;
+            }
+            if let Some(answer) =
+                self.ocsp_answer(response, certificate, issuer, when, budget, index)
+            {
+                answers.push(answer);
+            }
+        }
+        for crl in &self.crls {
+            if budget.is_spent() {
+                break;
+            }
+            if let Some(answer) = crl_answer(crl, certificate, issuer, when, budget) {
+                answers.push(answer);
+            }
+        }
+        strongest(answers.into_iter())
     }
 
     /// The anchored `path`, judged certificate first and anchor last,
     /// with every certificate below the anchor checked against its
     /// issuer (RFC 5280 sec.6.1.3 (a)(3)).
-    fn judge_path<'a>(&self, path: &'a [OwnedCert], when: When) -> JudgedPath<'a> {
+    ///
+    /// Every revocation verification is paid from `budget`, and pooled
+    /// response signers come from `index`.
+    fn judge_path<'a>(
+        &self,
+        path: &'a [OwnedCert],
+        when: When,
+        budget: &mut RevocationBudget,
+        index: &ResponderIndex<'_>,
+    ) -> JudgedPath<'a> {
         let steps = path
             .windows(2)
             .filter_map(|step| {
                 let [certificate, issuer] = step else {
                     return None;
                 };
-                Some(self.revocation_of(certificate.view(), issuer.view(), when))
+                Some(self.revocation_of(certificate.view(), issuer.view(), when, budget, index))
             })
             .collect();
         JudgedPath { path, steps }
@@ -763,41 +794,60 @@ impl MaterialPool {
     /// What one OCSP response says about `certificate`, when its signer
     /// is `issuer` or a responder `issuer` delegated, and a good answer
     /// was current at `at`.
+    ///
+    /// Responses that carry no entry for `certificate` under `issuer`
+    /// cost no verification; each signer tried for the rest is paid
+    /// from `budget`, and past it the response is no answer. The
+    /// issuer and the embedded certificates are matched by
+    /// `ResponderID` directly, the pooled signers through `index`,
+    /// which holds the same matches in pool order. The entries name
+    /// certificates under `issuer`, not under the signer, so the first
+    /// signer that verifies decides.
     fn ocsp_answer(
         &self,
         response: &OwnedOcspResponse,
         certificate: Certificate<'_>,
         issuer: Certificate<'_>,
         when: When,
+        budget: &mut RevocationBudget,
+        index: &ResponderIndex<'_>,
     ) -> Option<Answer> {
         let view = response.view();
         if view.status != OcspResponseStatus::Successful {
             return None;
         }
         let basic = view.basic.as_ref()?;
+        if !basic.carries_status_for(certificate, issuer) {
+            return None;
+        }
         let embedded = basic
             .embedded_cert_ders
             .iter()
             .filter_map(|der| Certificate::from_der(der).ok());
-        let pooled = self.certificates.iter().map(OwnedCert::view);
-        core::iter::once(issuer)
+        let direct = core::iter::once(issuer)
             .chain(embedded)
-            .chain(pooled)
-            .filter(|candidate| basic.responder_id.matches_certificate(*candidate))
-            .find_map(|candidate| {
-                let verified = VerifiedOcspResponse::verify(basic, candidate, issuer).ok()?;
-                let single = verified.response_for(certificate)?;
-                match single.status {
-                    CertStatus::Revoked { revoked_at, reason } => {
-                        Some(Answer::Revoked(revoked_at, reason))
-                    }
-                    CertStatus::Good => {
-                        accepted_window(certificate, single.this_update, single.next_update, when)
-                            .then_some(Answer::Good(basic.produced_at))
-                    }
-                    CertStatus::Unknown => None,
+            .filter(|candidate| basic.responder_id.matches_certificate(*candidate));
+        let pooled = index.matching(basic.responder_id).iter().copied();
+        for candidate in direct.chain(pooled) {
+            if !budget.spend() {
+                break;
+            }
+            let Ok(verified) = VerifiedOcspResponse::verify(basic, candidate, issuer) else {
+                continue;
+            };
+            let single = verified.response_for(certificate)?;
+            return match single.status {
+                CertStatus::Revoked { revoked_at, reason } => {
+                    Some(Answer::Revoked(revoked_at, reason))
                 }
-            })
+                CertStatus::Good => {
+                    accepted_window(certificate, single.this_update, single.next_update, when)
+                        .then_some(Answer::Good(basic.produced_at))
+                }
+                CertStatus::Unknown => None,
+            };
+        }
+        None
     }
 }
 
@@ -851,6 +901,81 @@ impl SearchBudget {
     }
 }
 
+/// The answer checks a judgement may still spend, from
+/// [`MAX_REVOCATION_VERIFICATIONS`].
+#[derive(Debug)]
+struct RevocationBudget {
+    /// Checks left.
+    remaining: usize,
+}
+
+impl RevocationBudget {
+    /// A full budget.
+    const fn new() -> Self {
+        Self {
+            remaining: MAX_REVOCATION_VERIFICATIONS,
+        }
+    }
+
+    /// Pay for one answer's check; `false`, paying nothing, when the
+    /// budget is spent.
+    const fn spend(&mut self) -> bool {
+        let Some(remaining) = self.remaining.checked_sub(1) else {
+            return false;
+        };
+        self.remaining = remaining;
+        true
+    }
+
+    /// Whether no check is left.
+    const fn is_spent(&self) -> bool {
+        self.remaining == 0
+    }
+
+    /// The checks paid so far.
+    #[cfg(test)]
+    const fn spent(&self) -> usize {
+        MAX_REVOCATION_VERIFICATIONS - self.remaining
+    }
+}
+
+/// The pool certificates indexed by the `ResponderID`s that select
+/// them, built once per judgement: finding a response's pooled signers
+/// is a lookup, not a scan that re-parses every pooled certificate —
+/// and hashes every key for `byKey` — per response per step.
+struct ResponderIndex<'a> {
+    /// Pooled certificates by encoded subject name, in pool order.
+    by_name: HashMap<&'a [u8], Vec<Certificate<'a>>>,
+    /// Pooled certificates by responder key hash, in pool order.
+    by_key: HashMap<ResponderKeyHash, Vec<Certificate<'a>>>,
+}
+
+impl<'a> ResponderIndex<'a> {
+    /// Every pool certificate under both its identities.
+    fn of_pool(pool: &'a MaterialPool) -> Self {
+        let mut by_name: HashMap<&'a [u8], Vec<Certificate<'a>>> = HashMap::new();
+        let mut by_key: HashMap<ResponderKeyHash, Vec<Certificate<'a>>> = HashMap::new();
+        for certificate in &pool.certificates {
+            let view = certificate.view();
+            by_name.entry(view.subject.as_der()).or_default().push(view);
+            by_key
+                .entry(ResponderKeyHash::from_subject_public_key(&view.spki))
+                .or_default()
+                .push(view);
+        }
+        Self { by_name, by_key }
+    }
+
+    /// The pooled certificates `id` selects, in pool order: the same
+    /// matches a scan with [`ResponderId::matches_certificate`] finds.
+    fn matching(&self, id: ResponderId<'_>) -> &[Certificate<'a>] {
+        match id {
+            ResponderId::ByName(name) => self.by_name.get(name.as_der()).map_or(&[], Vec::as_slice),
+            ResponderId::ByKey(hash) => self.by_key.get(&hash).map_or(&[], Vec::as_slice),
+        }
+    }
+}
+
 /// The two instants a judgement consults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct When {
@@ -882,6 +1007,20 @@ const MAX_ANCHORED_PATHS: usize = 16;
 /// path, signer, intermediate, root, costs two.
 const MAX_PATH_SEARCH_VERIFICATIONS: usize = MAX_ANCHORED_PATHS * MAX_PATH_DEPTH;
 
+/// Most revocation answers one judgement checks signatures for. The
+/// pool is filled from the document, so the answers are the document's
+/// to choose: responses that name the judged certificate but are
+/// signed by another key are each tried against every certificate the
+/// `ResponderID` selects, multiplying responses by signers at every
+/// step. One unit of budget pays for one answer — an OCSP response
+/// signature with its delegation check, or one CRL signature — and the
+/// budget pays for [`MAX_ANCHORED_PATHS`] paths of [`MAX_PATH_DEPTH`]
+/// certificates each, every step checking one OCSP answer and one CRL
+/// and sharing nothing; a FINEID judgement, signer and intermediate,
+/// costs a few units. Answers past the budget are no answers, as if
+/// the evidence lacked them.
+const MAX_REVOCATION_VERIFICATIONS: usize = MAX_ANCHORED_PATHS * MAX_PATH_DEPTH * 2;
+
 /// Judge `certificate` against `pool` and `anchors` for `role` at the
 /// validation time `when.at`.
 ///
@@ -901,7 +1040,11 @@ const MAX_PATH_SEARCH_VERIFICATIONS: usize = MAX_ANCHORED_PATHS * MAX_PATH_DEPTH
 /// most `MAX_ANCHORED_PATHS` paths and spends at most
 /// `MAX_PATH_SEARCH_VERIFICATIONS` signature verifications, and the
 /// partial path as many again; a spent budget leaves paths unfound and
-/// never anchors one the evidence does not verify. A certificate that
+/// never anchors one the evidence does not verify. Revocation answers
+/// are screened for relevance before any signature is verified, and
+/// checking them spends at most `MAX_REVOCATION_VERIFICATIONS` units
+/// of budget per judgement; past that the remaining answers are no
+/// answers, as if the evidence lacked them. A certificate that
 /// is itself such an anchor is anchored by its granted period alone, with
 /// nothing below it to check for revocation. Without an anchored path
 /// only the certificate is checked, against the first issuer of the
@@ -947,9 +1090,11 @@ pub fn judge(
     let mut budget = SearchBudget::new();
     pool.anchored_paths(anchors, role, at, &mut path, &mut paths, &mut budget);
     let search_exhausted = budget.is_spent();
+    let mut revocation_budget = RevocationBudget::new();
+    let responders = ResponderIndex::of_pool(pool);
     let judged: Vec<JudgedPath<'_>> = paths
         .iter()
-        .map(|path| pool.judge_path(path, when))
+        .map(|path| pool.judge_path(path, when, &mut revocation_budget, &responders))
         .collect();
     let compromised: Vec<CompromisedKey> =
         judged.iter().flat_map(JudgedPath::compromises).collect();
@@ -975,7 +1120,13 @@ pub fn judge(
         None => {
             let path = pool.partial_path(certificate, &step);
             let revocation = path.first().map_or(Revocation::Unavailable, |issuer| {
-                pool.revocation_of(view, issuer.view(), when)
+                pool.revocation_of(
+                    view,
+                    issuer.view(),
+                    when,
+                    &mut revocation_budget,
+                    &responders,
+                )
             });
             (path, revocation, None)
         }
@@ -993,29 +1144,48 @@ pub fn judge(
     }
 }
 
-/// Whether `certificate` may sign documents: no CA, a Key Usage that,
-/// when present, asserts `digitalSignature` or `nonRepudiation`, and
-/// only critical extensions this verifier processes.
+/// Whether `certificate` may sign documents: no CA, a Key Usage that
+/// asserts `digitalSignature` or `nonRepudiation` (RFC 5280 §4.2.1.3;
+/// EN 319 412-2 §4.3.2), an Extended Key Usage that permits document
+/// signing when present (RFC 5280 §4.2.1.12), and only critical extensions
+/// this verifier processes.
 fn fit_to_sign(certificate: Certificate<'_>) -> bool {
-    certificate.extensions.is_none_or(|extensions| {
+    certificate.extensions.is_some_and(|extensions| {
         path_extension_profile(extensions).is_ok_and(|profile| {
             !profile.basic_constraints.ca
-                && profile.key_usage.is_none_or(|usage| {
+                && profile.key_usage.is_some_and(|usage| {
                     usage.key_usage.digital_signature || usage.key_usage.non_repudiation
                 })
+                && profile
+                    .extended_key_usage
+                    .is_none_or(|eku| eku.fit_for_document_signing())
         })
     })
 }
 
 /// What one CRL says about `certificate`, when `issuer` signed it and a
 /// good answer was current at `at`.
+///
+/// Lists that cannot speak for `certificate` cost no verification;
+/// the signature check for the rest is paid from `budget`, and past it
+/// the list is no answer.
 fn crl_answer(
     crl: &OwnedCrl,
     certificate: Certificate<'_>,
     issuer: Certificate<'_>,
     when: When,
+    budget: &mut RevocationBudget,
 ) -> Option<Answer> {
     let view = crl.view();
+    if view.issuer != issuer.subject {
+        return None;
+    }
+    if !crl_speaks_for(&view, certificate, when) {
+        return None;
+    }
+    if !budget.spend() {
+        return None;
+    }
     let verified = VerifiedCrl::verify(&view, issuer).ok()?;
     // Read at the CRL's own `thisUpdate`, where it is never stale; the
     // acceptance window is applied below.
@@ -1033,6 +1203,20 @@ fn crl_answer(
         | RevocationStatus::NotYetValid
         | RevocationStatus::Unknown => None,
     }
+}
+
+/// Whether `crl` can speak for `certificate`: it names the
+/// certificate's issuer and is not stale at its own `thisUpdate`, and
+/// either it lists the serial, so a revocation counts whatever the
+/// window, or a good answer from it would be current at `at`. The
+/// cheap, unverified relevance screening [`crl_answer`] applies before
+/// it spends a signature verification; it decides where verification
+/// effort goes, so the budget is spent on answers that could count.
+fn crl_speaks_for(crl: &Crl<'_>, certificate: Certificate<'_>, when: When) -> bool {
+    crl.issuer == certificate.issuer
+        && crl.next_update.is_none_or(|next| crl.this_update <= next)
+        && (crl.find_serial(&certificate.serial()).is_some()
+            || accepted_window(certificate, crl.this_update, crl.next_update, when))
 }
 
 /// Whether a good answer with this window speaks for `certificate` at
@@ -1109,7 +1293,7 @@ fn valid_at(certificate: Certificate<'_>, at: DateTime) -> bool {
 /// Whether the certificate may issue a certificate with
 /// `intermediates_below` CA certificates between it and the end entity
 /// (RFC 5280 sec.6.1.4 (k), (l), (n)).
-fn may_issue(certificate: Certificate<'_>, intermediates_below: usize) -> bool {
+fn may_issue(certificate: Certificate<'_>, role: AnchorRole, intermediates_below: usize) -> bool {
     let Some(extensions) = certificate.extensions else {
         return false;
     };
@@ -1117,12 +1301,21 @@ fn may_issue(certificate: Certificate<'_>, intermediates_below: usize) -> bool {
         return false;
     };
     let constraints = profile.basic_constraints;
+    let eku_permitted = match role {
+        AnchorRole::CertificateIssuing => profile
+            .extended_key_usage
+            .is_none_or(|eku| eku.fit_for_document_signing()),
+        AnchorRole::TimeStamping => profile
+            .extended_key_usage
+            .is_none_or(|eku| eku.permits_time_stamping()),
+    };
     constraints.present
         && constraints.ca
         && !profile.name_constraints_present
         && profile
             .key_usage
             .is_none_or(|usage| usage.key_usage.key_cert_sign)
+        && eku_permitted
         && constraints.path_len.is_none_or(|limit| {
             usize::try_from(limit).is_ok_and(|limit| intermediates_below <= limit)
         })
@@ -1132,19 +1325,20 @@ fn may_issue(certificate: Certificate<'_>, intermediates_below: usize) -> bool {
 mod tests {
     use super::{
         AnchorError, AnchorRole, ChainVerdict, GrantedPeriod, MAX_PATH_DEPTH,
-        MAX_PATH_SEARCH_VERIFICATIONS, MaterialPool, Revocation, SearchBudget, TrustAnchor,
-        TrustAnchors, When, judge,
+        MAX_PATH_SEARCH_VERIFICATIONS, MAX_REVOCATION_VERIFICATIONS, MaterialPool, ResponderIndex,
+        Revocation, RevocationBudget, SearchBudget, TrustAnchor, TrustAnchors, When, judge,
     };
     use crate::crl::CrlReason;
     use crate::testkit::{
         BOOLEAN, CertificateSpec, DER_TRUE, INTEGER, OcspSpec, ResponderName, SEQUENCE, TestCurve,
         TestKey, ca_extensions, certificate, crl, crl_with_reason, day, extension, key_usage,
-        ocsp_response, tlv,
+        ocsp_responder_extensions, ocsp_response, tlv,
     };
     use crate::validation::ValidationMaterial;
+    use crate::verification::CertificationPath;
     use refineid_cms::oid::known;
     use refineid_cms::testkit::{KEY_USAGE_CA, KEY_USAGE_CA_UNUSED};
-    use refineid_cms::x509::OwnedCert;
+    use refineid_cms::x509::{DateTime, OwnedCert};
 
     /// Root common name.
     const ROOT: &str = "Synthetic Root CA";
@@ -1212,6 +1406,29 @@ mod tests {
     /// Verifications two two-step paths through two issuers of the
     /// signer cost: the signer under each, each under the root.
     const TWO_PATH_VERIFICATIONS: usize = 4;
+    /// Common name of the junk certificates an adversarial pool floods.
+    const JUNK_RESPONDER: &str = "Adversarial Responder";
+    /// Serial of the first junk certificate, above every other serial
+    /// here.
+    const FIRST_JUNK_SERIAL: u8 = 64;
+    /// Junk certificates sharing one `ResponderID` name in the
+    /// adversarial pool.
+    const JUNK_CERTIFICATES: usize = 20;
+    /// Junk OCSP responses under that `ResponderID` in the adversarial
+    /// pool, each naming the judged certificate but signed by another
+    /// key, so without a budget every response is tried against every
+    /// certificate: far more than [`MAX_REVOCATION_VERIFICATIONS`].
+    const JUNK_RESPONSES: usize = 20;
+    /// Serial no certificate here carries: answers naming it speak
+    /// about another certificate.
+    const ELSEWHERE_SERIAL: u8 = 99;
+    /// Badly signed CRLs from the judged issuer's own name in the
+    /// adversarial pool: more than [`MAX_REVOCATION_VERIFICATIONS`].
+    const JUNK_CRLS: usize = 300;
+    /// Common name of the delegated OCSP responder.
+    const RESPONDER: &str = "Synthetic OCSP Responder";
+    /// The responder's serial, above every chain serial here.
+    const RESPONDER_SERIAL: u8 = 9;
 
     /// Root, intermediate and signer, each with its key.
     struct Chain {
@@ -1274,7 +1491,16 @@ mod tests {
             &root_key,
         );
         let signer = certificate(
-            &spec(SIGNER_SERIAL, SIGNER, INTERMEDIATE, signer_ends, Vec::new()),
+            &spec(
+                SIGNER_SERIAL,
+                SIGNER,
+                INTERMEDIATE,
+                signer_ends,
+                vec![key_usage(
+                    crate::testkit::KEY_USAGE_NON_REPUDIATION_UNUSED,
+                    crate::testkit::KEY_USAGE_NON_REPUDIATION,
+                )],
+            ),
             &signer_key,
             &intermediate_key,
         );
@@ -2029,9 +2255,297 @@ mod tests {
         assert!(
             !judged(&signer_with(
                 &chain,
-                vec![non_repudiation, unknown_critical]
+                vec![non_repudiation.clone(), unknown_critical]
             )),
             "a critical extension this verifier does not process"
+        );
+
+        // Critical incompatible Extended Key Usages: must be rejected as unanchored (Partial path)
+        let server_auth_critical =
+            refineid_cms::testkit::extended_key_usage(refineid_cms::oid::known::KP_SERVER_AUTH);
+        assert!(
+            !judged(&signer_with(
+                &chain,
+                vec![non_repudiation.clone(), server_auth_critical.clone()]
+            )),
+            "critical serverAuth EKU must not sign documents"
+        );
+        let server_signer =
+            signer_with(&chain, vec![non_repudiation.clone(), server_auth_critical]);
+        let server_verdict = judge(
+            &server_signer,
+            &chain.pool(),
+            &issuing(&chain.root),
+            AnchorRole::CertificateIssuing,
+            at(VALIDATED),
+        );
+        assert!(
+            matches!(server_verdict.path, CertificationPath::Partial(_)),
+            "serverAuth leaf path must be Partial"
+        );
+
+        let ocsp_signing_critical =
+            refineid_cms::testkit::extended_key_usage(refineid_cms::oid::known::KP_OCSP_SIGNING);
+        assert!(
+            !judged(&signer_with(
+                &chain,
+                vec![non_repudiation.clone(), ocsp_signing_critical.clone()]
+            )),
+            "critical OCSPSigning EKU must not sign documents"
+        );
+        let ocsp_signer = signer_with(&chain, vec![non_repudiation.clone(), ocsp_signing_critical]);
+        let ocsp_verdict = judge(
+            &ocsp_signer,
+            &chain.pool(),
+            &issuing(&chain.root),
+            AnchorRole::CertificateIssuing,
+            at(VALIDATED),
+        );
+        assert!(
+            matches!(ocsp_verdict.path, CertificationPath::Partial(_)),
+            "OCSPSigning leaf path must be Partial"
+        );
+
+        let time_stamping_critical =
+            refineid_cms::testkit::extended_key_usage(refineid_cms::oid::known::KP_TIME_STAMPING);
+        assert!(
+            !judged(&signer_with(
+                &chain,
+                vec![non_repudiation.clone(), time_stamping_critical.clone()]
+            )),
+            "critical timeStamping EKU must not sign documents"
+        );
+        let tsa_signer = signer_with(
+            &chain,
+            vec![non_repudiation.clone(), time_stamping_critical],
+        );
+        let tsa_verdict = judge(
+            &tsa_signer,
+            &chain.pool(),
+            &issuing(&chain.root),
+            AnchorRole::CertificateIssuing,
+            at(VALIDATED),
+        );
+        assert!(
+            matches!(tsa_verdict.path, CertificationPath::Partial(_)),
+            "timeStamping leaf path must be Partial"
+        );
+
+        let client_auth_critical =
+            refineid_cms::testkit::extended_key_usage(refineid_cms::oid::known::KP_CLIENT_AUTH);
+        assert!(
+            !judged(&signer_with(
+                &chain,
+                vec![non_repudiation.clone(), client_auth_critical]
+            )),
+            "critical clientAuth EKU must not sign documents"
+        );
+
+        let code_signing_critical =
+            refineid_cms::testkit::extended_key_usage(refineid_cms::oid::known::KP_CODE_SIGNING);
+        assert!(
+            !judged(&signer_with(
+                &chain,
+                vec![non_repudiation.clone(), code_signing_critical]
+            )),
+            "critical codeSigning EKU must not sign documents"
+        );
+
+        // Non-critical incompatible Extended Key Usages (exclusively non-signing): must be rejected
+        let server_auth_non_critical = refineid_cms::testkit::non_critical_extended_key_usage(
+            refineid_cms::oid::known::KP_SERVER_AUTH,
+        );
+        assert!(
+            !judged(&signer_with(
+                &chain,
+                vec![non_repudiation.clone(), server_auth_non_critical]
+            )),
+            "non-critical serverAuth EKU alone must not sign documents"
+        );
+
+        let time_stamping_non_critical = refineid_cms::testkit::non_critical_extended_key_usage(
+            refineid_cms::oid::known::KP_TIME_STAMPING,
+        );
+        assert!(
+            !judged(&signer_with(
+                &chain,
+                vec![non_repudiation.clone(), time_stamping_non_critical]
+            )),
+            "non-critical timeStamping EKU alone must not sign documents"
+        );
+
+        let ocsp_signing_non_critical = refineid_cms::testkit::non_critical_extended_key_usage(
+            refineid_cms::oid::known::KP_OCSP_SIGNING,
+        );
+        assert!(
+            !judged(&signer_with(
+                &chain,
+                vec![non_repudiation.clone(), ocsp_signing_non_critical]
+            )),
+            "non-critical OCSPSigning EKU alone must not sign documents"
+        );
+
+        // Permitted document signing EKUs:
+        let doc_signing_critical = refineid_cms::testkit::extended_key_usage(
+            refineid_cms::oid::known::KP_DOCUMENT_SIGNING,
+        );
+        assert!(
+            judged(&signer_with(
+                &chain,
+                vec![non_repudiation.clone(), doc_signing_critical]
+            )),
+            "critical documentSigning EKU permits document signing"
+        );
+
+        let any_eku_critical = refineid_cms::testkit::extended_key_usage(
+            refineid_cms::oid::known::ANY_EXTENDED_KEY_USAGE,
+        );
+        assert!(
+            judged(&signer_with(
+                &chain,
+                vec![non_repudiation.clone(), any_eku_critical]
+            )),
+            "critical anyExtendedKeyUsage permits document signing"
+        );
+
+        let email_protection_critical = refineid_cms::testkit::extended_key_usage(
+            refineid_cms::oid::known::KP_EMAIL_PROTECTION,
+        );
+        assert!(
+            judged(&signer_with(
+                &chain,
+                vec![non_repudiation.clone(), email_protection_critical]
+            )),
+            "critical emailProtection EKU permits CMS/document signing"
+        );
+
+        let adobe_docs_critical = refineid_cms::testkit::extended_key_usage(
+            refineid_cms::oid::known::KP_ADOBE_AUTHENTIC_DOCUMENTS,
+        );
+        assert!(
+            judged(&signer_with(
+                &chain,
+                vec![non_repudiation.clone(), adobe_docs_critical]
+            )),
+            "critical Adobe authentic documents EKU permits document signing"
+        );
+
+        let doc_signing_non_critical = refineid_cms::testkit::non_critical_extended_key_usage(
+            refineid_cms::oid::known::KP_DOCUMENT_SIGNING,
+        );
+        assert!(
+            judged(&signer_with(
+                &chain,
+                vec![non_repudiation.clone(), doc_signing_non_critical]
+            )),
+            "non-critical documentSigning EKU permits document signing"
+        );
+
+        // RFC 9336 Document Signing:
+        let rfc9336_doc_signing = refineid_cms::testkit::non_critical_extended_key_usage(
+            refineid_cms::oid::known::KP_RFC9336_DOCUMENT_SIGNING,
+        );
+        assert!(
+            judged(&signer_with(
+                &chain,
+                vec![non_repudiation.clone(), rfc9336_doc_signing]
+            )),
+            "RFC 9336 documentSigning permits document signing"
+        );
+
+        // Custom unknown OID:
+        const CUSTOM_PURPOSE_OID: refineid_cms::oid::Oid<'static> =
+            refineid_cms::oid::Oid::const_new(
+                ::const_oid::ObjectIdentifier::new_unwrap("1.3.6.1.4.1.99999.1").as_bytes(),
+            );
+        let custom_critical = refineid_cms::testkit::extended_key_usage(CUSTOM_PURPOSE_OID);
+        assert!(
+            !judged(&signer_with(
+                &chain,
+                vec![non_repudiation.clone(), custom_critical]
+            )),
+            "critical unrecognized EKU must fail closed"
+        );
+
+        let custom_non_critical =
+            refineid_cms::testkit::non_critical_extended_key_usage(CUSTOM_PURPOSE_OID);
+        assert!(
+            !judged(&signer_with(
+                &chain,
+                vec![non_repudiation.clone(), custom_non_critical]
+            )),
+            "non-critical unrecognized EKU alone must not sign documents"
+        );
+
+        let server_and_custom = refineid_cms::testkit::extended_key_usage_with_criticality(
+            &[refineid_cms::oid::known::KP_SERVER_AUTH, CUSTOM_PURPOSE_OID],
+            false,
+        );
+        assert!(
+            !judged(&signer_with(
+                &chain,
+                vec![non_repudiation.clone(), server_and_custom]
+            )),
+            "serverAuth + custom OID without document signing must not sign documents"
+        );
+
+        let doc_and_custom = refineid_cms::testkit::extended_key_usage_with_criticality(
+            &[
+                refineid_cms::oid::known::KP_DOCUMENT_SIGNING,
+                CUSTOM_PURPOSE_OID,
+            ],
+            false,
+        );
+        assert!(
+            judged(&signer_with(
+                &chain,
+                vec![non_repudiation.clone(), doc_and_custom]
+            )),
+            "documentSigning + custom OID permits document signing"
+        );
+
+        // Leaf lacking KeyUsage entirely must be rejected
+        assert!(
+            !judged(&signer_with(&chain, vec![])),
+            "leaf certificate lacking KeyUsage must not sign documents"
+        );
+
+        // Subordinate CA with serverAuth-only EKU: must be rejected when issuing document signers
+        let mut server_auth_ca_exts = ca_extensions();
+        server_auth_ca_exts.push(refineid_cms::testkit::non_critical_extended_key_usage(
+            refineid_cms::oid::known::KP_SERVER_AUTH,
+        ));
+        let server_ca_chain = chain_with(ENDS, ENDS, server_auth_ca_exts);
+        let valid_signer = signer_with(&server_ca_chain, vec![non_repudiation.clone()]);
+        let server_ca_verdict = judge(
+            &valid_signer,
+            &server_ca_chain.pool(),
+            &issuing(&server_ca_chain.root),
+            AnchorRole::CertificateIssuing,
+            at(VALIDATED),
+        );
+        assert!(
+            !server_ca_verdict.path.is_anchored(),
+            "intermediate CA with serverAuth EKU must not issue document signers"
+        );
+
+        // Subordinate CA with documentSigning EKU: can issue document signers
+        let mut doc_sign_ca_exts = ca_extensions();
+        doc_sign_ca_exts.push(refineid_cms::testkit::non_critical_extended_key_usage(
+            refineid_cms::oid::known::KP_DOCUMENT_SIGNING,
+        ));
+        let doc_ca_chain = chain_with(ENDS, ENDS, doc_sign_ca_exts);
+        let doc_signer = signer_with(&doc_ca_chain, vec![non_repudiation]);
+        let doc_ca_verdict = judge(
+            &doc_signer,
+            &doc_ca_chain.pool(),
+            &issuing(&doc_ca_chain.root),
+            AnchorRole::CertificateIssuing,
+            at(VALIDATED),
+        );
+        assert!(
+            doc_ca_verdict.path.is_anchored(),
+            "intermediate CA with documentSigning EKU can issue document signers"
         );
     }
 
@@ -2545,5 +3059,602 @@ mod tests {
         let (found, spent) = search(&pool, &chain.signer, &anchors);
         assert_eq!(found.len(), REISSUED_PATHS);
         assert_eq!(spent, TWO_PATH_VERIFICATIONS);
+    }
+
+    /// Noon of `day_number`, `seconds` later: distinct evidence times
+    /// so each flooded answer is distinct DER the pool keeps.
+    fn second(day_number: u8, seconds: u64) -> DateTime {
+        DateTime::from_unix_duration(
+            day(day_number).unix_duration() + core::time::Duration::from_secs(seconds),
+        )
+        .expect("a datetime")
+    }
+
+    /// `certificates` junk certificates sharing [`JUNK_RESPONDER`] as
+    /// subject, each under `junk_key`.
+    fn junk_certificates(junk_key: &TestKey, certificates: usize) -> Vec<Vec<u8>> {
+        (FIRST_JUNK_SERIAL..)
+            .take(certificates)
+            .map(|serial| {
+                certificate(
+                    &spec(serial, JUNK_RESPONDER, JUNK_RESPONDER, ENDS, Vec::new()),
+                    junk_key,
+                    junk_key,
+                )
+            })
+            .collect()
+    }
+
+    /// `responses` OCSP responses under `responder`, each naming
+    /// `serial` under `issuer` but signed by `attacker_key`, which none
+    /// of the junk certificates carries.
+    fn junk_responses(
+        attacker_key: &TestKey,
+        issuer: &OwnedCert,
+        serial: u8,
+        responses: usize,
+        responder: ResponderName<'_>,
+    ) -> Vec<Vec<u8>> {
+        (0..responses)
+            .map(|index| {
+                ocsp_response(&OcspSpec {
+                    responder_key: attacker_key,
+                    responder,
+                    issuer,
+                    serial,
+                    revoked: None,
+                    produced_at: second(ANSWERED, index as u64),
+                    this_update: day(ANSWERED),
+                    next_update: Some(day(ENDS)),
+                    embedded: Vec::new(),
+                    cert_id: crate::testkit::CertIdAlgorithm::Sha1,
+                    revocation_reason: None,
+                    response_extensions: Vec::new(),
+                })
+            })
+            .collect()
+    }
+
+    /// `lists` CRLs from `issuer_name`, each signed by `key`, distinct
+    /// by `thisUpdate` from `this_day` with `next_day` as `nextUpdate`,
+    /// each listing `serial`.
+    fn junk_crls(
+        issuer_name: &str,
+        key: &TestKey,
+        serial: u8,
+        this_day: u8,
+        next_day: Option<u8>,
+        lists: usize,
+    ) -> Vec<Vec<u8>> {
+        (0..lists)
+            .map(|index| {
+                crl(
+                    issuer_name,
+                    key,
+                    second(this_day, index as u64),
+                    next_day.map(day),
+                    &[serial],
+                    day(REVOKED),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn revocation_over_an_adversarial_pool_spends_a_bounded_budget() {
+        let chain = chain(ENDS);
+        let issuer = OwnedCert::from_der(&chain.intermediate).expect("intermediate parses");
+        let junk_key = TestKey::derive(TestCurve::P256, b"junk");
+        let attacker_key = TestKey::derive(TestCurve::P256, b"attacker");
+        // Both `ResponderID` forms select every junk certificate: by
+        // name they share the subject, by key they share the key.
+        for responder in [
+            ResponderName::ByName(JUNK_RESPONDER),
+            ResponderName::ByKey(&junk_key),
+        ] {
+            let mut pool = chain.pool();
+            pool.add_certificate_ders(&junk_certificates(&junk_key, JUNK_CERTIFICATES));
+            pool.add_material(&ValidationMaterial {
+                certificates: Vec::new(),
+                ocsp_responses: junk_responses(
+                    &attacker_key,
+                    &issuer,
+                    SIGNER_SERIAL,
+                    JUNK_RESPONSES,
+                    responder,
+                ),
+                crls: Vec::new(),
+            });
+            assert_eq!(pool.certificates.len(), JUNK_CERTIFICATES + 2);
+            assert_eq!(pool.ocsp_responses.len(), JUNK_RESPONSES);
+            let mut budget = RevocationBudget::new();
+            let responders = ResponderIndex::of_pool(&pool);
+            let revocation = pool.revocation_of(
+                chain.signer.view(),
+                issuer.view(),
+                at(VALIDATED),
+                &mut budget,
+                &responders,
+            );
+            assert_eq!(
+                revocation,
+                Revocation::Unavailable,
+                "nothing genuine answers"
+            );
+            assert_eq!(
+                budget.spent(),
+                MAX_REVOCATION_VERIFICATIONS,
+                "the bound ends it, not the {JUNK_RESPONSES} responses by {JUNK_CERTIFICATES} signers"
+            );
+        }
+    }
+
+    #[test]
+    fn a_flood_of_broken_answers_below_the_budget_leaves_genuine_answers() {
+        let chain = chain(ENDS);
+        let issuer = OwnedCert::from_der(&chain.intermediate).expect("intermediate parses");
+        let junk_key = TestKey::derive(TestCurve::P256, b"junk");
+        let attacker_key = TestKey::derive(TestCurve::P256, b"attacker");
+        let mut pool = chain.pool();
+        pool.add_certificate_ders(&junk_certificates(&junk_key, 5));
+        let mut responses = vec![chain.good(), chain.intermediate_ocsp(false)];
+        responses.extend(junk_responses(
+            &attacker_key,
+            &issuer,
+            SIGNER_SERIAL,
+            5,
+            ResponderName::ByName(JUNK_RESPONDER),
+        ));
+        pool.add_material(&ValidationMaterial {
+            certificates: Vec::new(),
+            ocsp_responses: responses,
+            crls: Vec::new(),
+        });
+        let verdict = judge(
+            &chain.signer,
+            &pool,
+            &issuing(&chain.root),
+            AnchorRole::CertificateIssuing,
+            at(VALIDATED),
+        );
+        assert!(verdict.path.is_anchored());
+        assert_eq!(verdict.revocation, Revocation::Good { at: day(ANSWERED) });
+    }
+
+    #[test]
+    fn answers_about_another_certificate_cost_no_verification() {
+        let chain = chain(ENDS);
+        let issuer = OwnedCert::from_der(&chain.intermediate).expect("intermediate parses");
+        let junk_key = TestKey::derive(TestCurve::P256, b"junk");
+        let attacker_key = TestKey::derive(TestCurve::P256, b"attacker");
+        let mut pool = chain.pool();
+        pool.add_certificate_ders(&junk_certificates(&junk_key, JUNK_CERTIFICATES));
+        pool.add_material(&ValidationMaterial {
+            certificates: Vec::new(),
+            ocsp_responses: junk_responses(
+                &attacker_key,
+                &issuer,
+                ELSEWHERE_SERIAL,
+                JUNK_RESPONSES,
+                ResponderName::ByName(JUNK_RESPONDER),
+            ),
+            crls: Vec::new(),
+        });
+        let mut budget = RevocationBudget::new();
+        let responders = ResponderIndex::of_pool(&pool);
+        let revocation = pool.revocation_of(
+            chain.signer.view(),
+            issuer.view(),
+            at(VALIDATED),
+            &mut budget,
+            &responders,
+        );
+        assert_eq!(revocation, Revocation::Unavailable);
+        assert_eq!(
+            budget.spent(),
+            0,
+            "relevance is screened before any signature"
+        );
+    }
+
+    #[test]
+    fn crls_from_the_judged_issuer_are_budgeted_and_others_are_free() {
+        let chain = chain(ENDS);
+        let issuer = OwnedCert::from_der(&chain.intermediate).expect("intermediate parses");
+        // Badly signed lists from the judged issuer's own name: each
+        // costs a verification, past the budget they are no answers.
+        let attacker_key = TestKey::derive(TestCurve::P384, b"crl attacker");
+        let mut pool = chain.pool();
+        pool.add_material(&ValidationMaterial {
+            certificates: Vec::new(),
+            ocsp_responses: Vec::new(),
+            crls: junk_crls(
+                INTERMEDIATE,
+                &attacker_key,
+                SIGNER_SERIAL,
+                ANSWERED,
+                Some(ENDS),
+                JUNK_CRLS,
+            ),
+        });
+        assert_eq!(pool.crls.len(), JUNK_CRLS);
+        let mut budget = RevocationBudget::new();
+        let responders = ResponderIndex::of_pool(&pool);
+        let revocation = pool.revocation_of(
+            chain.signer.view(),
+            issuer.view(),
+            at(VALIDATED),
+            &mut budget,
+            &responders,
+        );
+        assert_eq!(
+            revocation,
+            Revocation::Unavailable,
+            "nothing genuine answers"
+        );
+        assert_eq!(
+            budget.spent(),
+            MAX_REVOCATION_VERIFICATIONS,
+            "the bound ends it"
+        );
+
+        // Lists from another issuer never reach a signature.
+        let mut pool = chain.pool();
+        pool.add_material(&ValidationMaterial {
+            certificates: Vec::new(),
+            ocsp_responses: Vec::new(),
+            crls: junk_crls(
+                JUNK_RESPONDER,
+                &attacker_key,
+                SIGNER_SERIAL,
+                ANSWERED,
+                Some(ENDS),
+                10,
+            ),
+        });
+        let mut budget = RevocationBudget::new();
+        let responders = ResponderIndex::of_pool(&pool);
+        let revocation = pool.revocation_of(
+            chain.signer.view(),
+            issuer.view(),
+            at(VALIDATED),
+            &mut budget,
+            &responders,
+        );
+        assert_eq!(revocation, Revocation::Unavailable);
+        assert_eq!(
+            budget.spent(),
+            0,
+            "another issuer's lists cost no verification"
+        );
+
+        // Expired lists from the judged issuer that do not name the
+        // signer cannot speak for it either.
+        let mut pool = chain.pool();
+        pool.add_material(&ValidationMaterial {
+            certificates: Vec::new(),
+            ocsp_responses: Vec::new(),
+            crls: junk_crls(
+                INTERMEDIATE,
+                &attacker_key,
+                ELSEWHERE_SERIAL,
+                ISSUED,
+                Some(ENDED_EARLY),
+                10,
+            ),
+        });
+        let mut budget = RevocationBudget::new();
+        let responders = ResponderIndex::of_pool(&pool);
+        let revocation = pool.revocation_of(
+            chain.signer.view(),
+            issuer.view(),
+            at(VALIDATED),
+            &mut budget,
+            &responders,
+        );
+        assert_eq!(revocation, Revocation::Unavailable);
+        assert_eq!(
+            budget.spent(),
+            0,
+            "an expired list that names another serial costs no verification"
+        );
+
+        // A current list from the judged issuer that omits the signer
+        // is absence evidence, and still verified.
+        let mut pool = chain.pool();
+        pool.add_material(&ValidationMaterial {
+            certificates: Vec::new(),
+            ocsp_responses: Vec::new(),
+            crls: junk_crls(
+                INTERMEDIATE,
+                &chain.intermediate_key,
+                ELSEWHERE_SERIAL,
+                ANSWERED,
+                Some(ENDS),
+                3,
+            ),
+        });
+        let mut budget = RevocationBudget::new();
+        let responders = ResponderIndex::of_pool(&pool);
+        let revocation = pool.revocation_of(
+            chain.signer.view(),
+            issuer.view(),
+            at(VALIDATED),
+            &mut budget,
+            &responders,
+        );
+        assert_eq!(
+            revocation,
+            Revocation::Good {
+                at: second(ANSWERED, 2)
+            }
+        );
+        assert_eq!(budget.spent(), 3, "each absence is checked");
+    }
+
+    #[test]
+    fn junk_ordered_before_a_genuine_revocation_starves_it_to_unavailable() {
+        let chain = chain(ENDS);
+        let issuer = OwnedCert::from_der(&chain.intermediate).expect("intermediate parses");
+        let junk_key = TestKey::derive(TestCurve::P256, b"junk");
+        let attacker_key = TestKey::derive(TestCurve::P256, b"attacker");
+        for responder in [
+            ResponderName::ByName(JUNK_RESPONDER),
+            ResponderName::ByKey(&junk_key),
+        ] {
+            let mut pool = chain.pool();
+            pool.add_certificate_ders(&junk_certificates(&junk_key, JUNK_CERTIFICATES));
+            let mut responses = junk_responses(
+                &attacker_key,
+                &issuer,
+                SIGNER_SERIAL,
+                JUNK_RESPONSES,
+                responder,
+            );
+            responses.push(chain.ocsp(true, ANSWERED, Some(ENDS)));
+            pool.add_material(&ValidationMaterial {
+                certificates: Vec::new(),
+                ocsp_responses: responses,
+                crls: Vec::new(),
+            });
+            let mut budget = RevocationBudget::new();
+            let responders = ResponderIndex::of_pool(&pool);
+            let revocation = pool.revocation_of(
+                chain.signer.view(),
+                issuer.view(),
+                at(VALIDATED),
+                &mut budget,
+                &responders,
+            );
+            // The pool is the document's to order; junk first reads
+            // like the genuine answer omitted, never like a better
+            // answer.
+            assert_eq!(revocation, Revocation::Unavailable);
+            assert_eq!(budget.spent(), MAX_REVOCATION_VERIFICATIONS);
+        }
+    }
+
+    #[test]
+    fn a_response_whose_signer_is_nowhere_costs_no_verification() {
+        let chain = chain(ENDS);
+        let issuer = OwnedCert::from_der(&chain.intermediate).expect("intermediate parses");
+        let attacker_key = TestKey::derive(TestCurve::P256, b"attacker");
+        // Relevant entries, so the screen passes, but a `ResponderID`
+        // no pooled certificate carries and the issuer does not match.
+        for responder in [
+            ResponderName::ByName("Unknown Responder"),
+            ResponderName::ByKey(&attacker_key),
+        ] {
+            let mut pool = chain.pool();
+            pool.add_material(&ValidationMaterial {
+                certificates: Vec::new(),
+                ocsp_responses: junk_responses(
+                    &attacker_key,
+                    &issuer,
+                    SIGNER_SERIAL,
+                    JUNK_RESPONSES,
+                    responder,
+                ),
+                crls: Vec::new(),
+            });
+            let mut budget = RevocationBudget::new();
+            let responders = ResponderIndex::of_pool(&pool);
+            let revocation = pool.revocation_of(
+                chain.signer.view(),
+                issuer.view(),
+                at(VALIDATED),
+                &mut budget,
+                &responders,
+            );
+            assert_eq!(revocation, Revocation::Unavailable);
+            assert_eq!(budget.spent(), 0, "a miss looks up nothing to try");
+        }
+    }
+
+    #[test]
+    fn a_listed_revocation_counts_whatever_the_window_but_a_stale_list_is_no_answer() {
+        let chain = chain(ENDS);
+        let issuer = OwnedCert::from_der(&chain.intermediate).expect("intermediate parses");
+        // A genuine list naming the signer, expired: the revocation
+        // counts, window or not.
+        let mut pool = chain.pool();
+        pool.add_material(&ValidationMaterial {
+            certificates: Vec::new(),
+            ocsp_responses: Vec::new(),
+            crls: junk_crls(
+                INTERMEDIATE,
+                &chain.intermediate_key,
+                SIGNER_SERIAL,
+                ISSUED,
+                Some(ENDED_EARLY),
+                1,
+            ),
+        });
+        let mut budget = RevocationBudget::new();
+        let responders = ResponderIndex::of_pool(&pool);
+        let revocation = pool.revocation_of(
+            chain.signer.view(),
+            issuer.view(),
+            at(VALIDATED),
+            &mut budget,
+            &responders,
+        );
+        assert_eq!(
+            revocation,
+            Revocation::Revoked {
+                at: day(REVOKED),
+                reason: None
+            }
+        );
+        assert_eq!(budget.spent(), 1);
+
+        // A genuine list naming the signer, with no `nextUpdate`.
+        let mut pool = chain.pool();
+        pool.add_material(&ValidationMaterial {
+            certificates: Vec::new(),
+            ocsp_responses: Vec::new(),
+            crls: junk_crls(
+                INTERMEDIATE,
+                &chain.intermediate_key,
+                SIGNER_SERIAL,
+                ANSWERED,
+                None,
+                1,
+            ),
+        });
+        let mut budget = RevocationBudget::new();
+        let responders = ResponderIndex::of_pool(&pool);
+        let revocation = pool.revocation_of(
+            chain.signer.view(),
+            issuer.view(),
+            at(VALIDATED),
+            &mut budget,
+            &responders,
+        );
+        assert_eq!(
+            revocation,
+            Revocation::Revoked {
+                at: day(REVOKED),
+                reason: None
+            }
+        );
+        assert_eq!(budget.spent(), 1);
+
+        // Self-stale lists, genuine signatures or not: stale is
+        // decided before entries, so neither verifies.
+        let mut pool = chain.pool();
+        let mut lists = junk_crls(
+            INTERMEDIATE,
+            &chain.intermediate_key,
+            SIGNER_SERIAL,
+            ANSWERED,
+            Some(ISSUED),
+            1,
+        );
+        lists.extend(junk_crls(
+            INTERMEDIATE,
+            &chain.intermediate_key,
+            ELSEWHERE_SERIAL,
+            ANSWERED,
+            Some(ISSUED),
+            1,
+        ));
+        pool.add_material(&ValidationMaterial {
+            certificates: Vec::new(),
+            ocsp_responses: Vec::new(),
+            crls: lists,
+        });
+        let mut budget = RevocationBudget::new();
+        let responders = ResponderIndex::of_pool(&pool);
+        let revocation = pool.revocation_of(
+            chain.signer.view(),
+            issuer.view(),
+            at(VALIDATED),
+            &mut budget,
+            &responders,
+        );
+        assert_eq!(revocation, Revocation::Unavailable);
+        assert_eq!(budget.spent(), 0);
+
+        // A post-dated list the issuer genuinely signed: its window
+        // speaks for nothing.
+        let mut pool = chain.pool();
+        pool.add_material(&ValidationMaterial {
+            certificates: Vec::new(),
+            ocsp_responses: Vec::new(),
+            crls: junk_crls(
+                INTERMEDIATE,
+                &chain.intermediate_key,
+                ELSEWHERE_SERIAL,
+                VALIDATED + 1,
+                Some(ENDS),
+                1,
+            ),
+        });
+        let mut budget = RevocationBudget::new();
+        let responders = ResponderIndex::of_pool(&pool);
+        let revocation = pool.revocation_of(
+            chain.signer.view(),
+            issuer.view(),
+            at(VALIDATED),
+            &mut budget,
+            &responders,
+        );
+        assert_eq!(revocation, Revocation::Unavailable);
+        assert_eq!(budget.spent(), 0);
+    }
+
+    #[test]
+    fn a_delegated_responder_found_in_the_pool_answers() {
+        let chain = chain(ENDS);
+        let issuer = OwnedCert::from_der(&chain.intermediate).expect("intermediate parses");
+        let responder_key = TestKey::derive(TestCurve::P256, b"ocsp responder");
+        let responder = certificate(
+            &spec(
+                RESPONDER_SERIAL,
+                RESPONDER,
+                INTERMEDIATE,
+                ENDS,
+                ocsp_responder_extensions(true),
+            ),
+            &responder_key,
+            &chain.intermediate_key,
+        );
+        for responder_id in [
+            ResponderName::ByName(RESPONDER),
+            ResponderName::ByKey(&responder_key),
+        ] {
+            let mut pool = chain.pool();
+            pool.add_certificate_ders(std::slice::from_ref(&responder));
+            pool.add_material(&ValidationMaterial {
+                certificates: Vec::new(),
+                ocsp_responses: vec![ocsp_response(&OcspSpec {
+                    responder_key: &responder_key,
+                    responder: responder_id,
+                    issuer: &issuer,
+                    serial: SIGNER_SERIAL,
+                    revoked: None,
+                    produced_at: day(ANSWERED),
+                    this_update: day(ANSWERED),
+                    next_update: Some(day(ENDS)),
+                    embedded: Vec::new(),
+                    cert_id: crate::testkit::CertIdAlgorithm::Sha1,
+                    revocation_reason: None,
+                    response_extensions: Vec::new(),
+                })],
+                crls: Vec::new(),
+            });
+            let mut budget = RevocationBudget::new();
+            let responders = ResponderIndex::of_pool(&pool);
+            let revocation = pool.revocation_of(
+                chain.signer.view(),
+                issuer.view(),
+                at(VALIDATED),
+                &mut budget,
+                &responders,
+            );
+            assert_eq!(revocation, Revocation::Good { at: day(ANSWERED) });
+            assert_eq!(budget.spent(), 1, "the pooled signer is found at once");
+        }
     }
 }

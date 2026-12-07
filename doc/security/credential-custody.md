@@ -1,242 +1,117 @@
 # Credential custody
 
-This is the contract for code that bears a PIN, the PUK or the CAN. The
-public tree implements the refined input types, the credential-command
-ownership types, and the PKCS#11 module's held PIN1
-(`crates/pkcs11/src/pin_cache.rs`), which follows the rules below.
+Contract for all code handling PIN1, PIN2, PUK, activation PIN, or CAN.
+See also [security-and-usability-balance.md](security-and-usability-balance.md).
 
-See also [Security and Usability Balance](security-and-usability-balance.md) for
-the architectural consensus on unattended PIN 1 authentication and explicit
-batch signing for PIN 2.
+The custody rules below are settled product decisions (not open to
+re-litigation in reviews). Non-negotiable: **no PIN is ever written to
+any store that survives the process, a device restart, card removal, or
+RAPP identity removal.** (An OS-reaped process component such as macOS
+CryptoTokenKit extension memory is process memory, not storage.)
 
-The PIN custody below is a settled product decision, not an open question.
-Holding PIN 1 is a convenience that the product requires: services such as
-web sites that demand a PIN 1 authentication on every page are unusable
-without it. PIN 2 is held only for a batch the holder sees whole, and for
-no longer than that batch takes. A review that proposes dropping the held
-PIN 1, prompting for it on every use, or lengthening PIN 2 custody is
-answered by reference to this document and closed. The exact length of
-custody is not debated either: PIN 1 lasts until an invalidation event,
-PIN 2 the minimum that completes the job. What is never negotiable is
-persistence: no PIN, in any form, is written to any store that survives
-the process, a device restart, the card leaving the reader, or the RAPP
-identity being forgotten. The platform may hold PIN 1 for the process in a
-component the operating system owns and reaps, as the macOS
-CryptoTokenKit extension does with the operating system's own PIN prompt
-filling it; that is still process memory, not storage.
+## Retry floor (never spend the last try)
 
-## The retry floor: never the software that locks the card
+RefineID never spends a credential's last try, regardless of card
+profile (FINEID 5-try or Estonian eID 3-try). Before any command that
+can spend a PIN1, PIN2, PUK, or activation-code try (`VERIFY`,
+`CHANGE REFERENCE DATA`, `RESET RETRY COUNTER`, org-card PUK `VERIFY`,
+or PACE with PIN/PUK), `refineid-auth` (`check_retry_floor_with_scheme`)
+probes the card's tries left without spending one:
 
-RefineID never spends an attempt that could block the card. Before any
-command that can spend a PIN 1, PIN 2, PUK or activation-code try --
-VERIFY, CHANGE REFERENCE DATA presenting the current PIN, or RESET
-RETRY COUNTER and the organizational card's PUK VERIFY presenting the
-PUK -- the primitive in `refineid-auth` that sends it reads the card's
-tries left for that credential without spending one and applies one
-rule, `check_retry_floor`, the same for every credential. The
-primitives enforce it themselves, so no caller can spend a try by
-mistake; a caller that has read the counter for a purpose of its own
-applies the same rule earlier, to refuse before it asks for the entry.
+- **Refused:** 1 try left (the last attempt — for PIN1, PIN2, PUK, and
+  activation code alike), or any unreadable count (missing counter,
+  count above the card profile's retry limit — 5 on FINEID, 3 on
+  Estonian eID — or PUK reported verified with no remaining count). Send
+  nothing; report credential and tries left only (RAPP returns
+  `retry_floor`, RAPP v26.11.8 §10.2).
+- **Sent:** 2 or more tries left (within the profile's limit); PIN1/PIN2
+  verified in current security context; or 0 tries left / blocked (the
+  card answers without spending a try, preserving card-allowed
+  recovery).
+- **PUK recovery:** allowed at any PIN1/PIN2 counter (0, blocked, 1, or
+  higher) and gated solely by the PUK's own counter — only the last PUK
+  try (or an unreadable PUK counter) is refused. Over PACE, `MSE:Set AT`
+  supplies the initial counter and each refusal lowers the channel's
+  tracked count ([PACE](../reference/pace.md)).
 
-- **Refused**: two or one tries left, and any answer that carries no
-  readable count -- a status with no counter, a count above five, and
-  a PUK the card reports verified, which carries no count of the try a
-  wrong PUK would spend. Nothing is sent, and the refusal names the
-  credential and the tries left, never candidate credential data. RAPP
-  answers a PIN refusal as `retry_floor` (RAPP v26.11.2 section 10.2).
-- **Sent**: five, four or three tries left, and PIN 1 or PIN 2 reported
-  verified in the card's current security context. Sent also at no
-  tries left and at a credential the card reports blocked: the card
-  answers for itself and spends nothing, and RefineID cannot know
-  whether the code in the holder's hand is a PUK or an activation code,
-  so it never closes a recovery the card would allow. The blocked
-  answer is the card's, reported as it came.
-- **The PUK is read on the same scale.** FINEID S1 v4.2 leaves the
-  PUK's try limit to card personalization; RefineID presents the PUK --
-  to unblock a PIN, or as the activation PIN on a card that ships with
-  blocked PINs -- under the rule above, on the PUK's own counter,
-  whatever the target PIN's counter reads. A PACE handshake with the
-  PUK or a PIN as the password is a presentation too: the `MSE:Set AT`
-  answer is the counter, read before the first `GENERAL AUTHENTICATE`.
-  On the channel
-  it opens, a further presentation of the same credential is floored on
-  the channel's record of that answer, lowered by every later refusal
-  and never raised (see [PACE](../reference/pace.md)). A blocked PUK
-  cannot be recovered, so a PUK refusal names no other credential. The
-  unblock is gated by the PUK's counter alone: it stays available
-  whatever the PIN 1 and PIN 2 counters read, a blocked PIN included.
+## PIN2: per signature or batch
 
-The last attempts belong to the cardholder: other software may spend
-them, but a lockout is never RefineID's doing. Holding PIN 1 for reuse is
-stricter still: it requires the PIN 1 counter at its full allowance, read as
-five tries left or as PIN 1 verified (below).
+Per FINEID S4-1 v4.2 §§4.1, 8.1.7, PIN2 is entered manually for each
+qualified signature or once for a batch the holder sees whole (RAPP
+v26.11.8 §9.3), carried only through that batch, and destroyed at its
+end. Never held between operations. Reconstructed as `Pin2`, consumed at
+most once, and zeroized on every path (on org cards, PACE with PIN2
+unlocks one qualified signature without a separate `VERIFY`).
 
-## PIN2: every signature or batch
+## PIN1: held in memory while card is present
 
-FINEID S4-1 v4.2 sections 4.1 and 8.1.7 require manual PIN entry for every
-qualified-signature operation. PIN2 is entered for every signature, or once
-for a batch the holder sees whole (RAPP v26.11.2 section 9.3); it is carried
-only through that batch's signatures and destroyed at its end. It is never
-kept between operations.
+Authentication PIN1 is held in memory while the card stays present
+(never applies to PIN2 or qualified signing):
 
-Each use is still reconstructed as `Pin2`, consumed by an at-most-once
-credential command, and zeroized on every success or error path. On an
-organizational card a use may instead be the PACE handshake that opens
-the secure channel with PIN 2: the handshake derives its nonce key from
-the PIN and never sends it, and the channel carries one PIN 2
-presentation that unlocks one qualified signature, so that signature
-sends no VERIFY. PIN2 must
-never be clonable, serializable, persisted, placed on a command line, stored
-in an environment variable, or rendered by `Debug`, tracing, panic, or error
-output.
+- Held in process memory only, from first card-confirmed `VERIFY`
+  success until an invalidation event (no idle timer, never persisted;
+  RAPP v26.11.8 §11 item 2).
+- Re-presented per operation unless a fresh card probe reports PIN1
+  already verified in session (FINEID S1 v4.2 §3.5). Never assume
+  verification state.
+- Holding is permitted **only** when the PIN1 counter is at the card
+  profile's full retry limit (5 on FINEID, 3 on Estonian eID) or
+  reported verified in session (`pin1_status_permits_reusable_cache`).
+  An entry entered below full may be held only *after* card-confirmed
+  success resets the counter to its full limit. Bound to full card token
+  ID and PIN1 auth role only (no PIN management or PIN2).
+- **Destructive checkout:** atomically remove from held state -> run one
+  operation -> restore only on card-confirmed success, or after a
+  transport/NFC glitch once a subsequent retry-counter probe confirms
+  the card did not decrement it. Dropped in-flight checkouts destroy the
+  value.
 
-## PIN1 authentication: held until the card leaves
+## Locked phone serves nothing
 
-FINEID S4-1 v4.2 sections 4.1 and 8.1.7 require user interaction and manual
-PIN1 entry for every authentication-key signing operation. RefineID's explicit
-product decision is to provide a convenience exception for PIN1
-authentication operations, bounded by the card's presence, including TLS
-client-auth signatures driven by CryptoTokenKit. The software re-presents PIN1
-to the card for every operation, except when the card itself answers the
-probe as already verified in the current session: a successful VERIFY sets
-the try counter to its limit and the validated flag true (FINEID S1 v4.2
-section 3.5), so such a card signs without another VERIFY. Verification
-state is never assumed; it is read from the card before every command. This
-exception must be disclosed as a profile deviation in public
-release documentation. It never extends to PIN2 or either qualified-signature
-key. The current specification is published on the
-[DVV FINEID specifications page](https://dvv.fi/en/fineid-specifications).
-
-PIN1 is held in process memory from the first card-confirmed successful use
-until one of the invalidation events below; there is no idle window or
-countdown. It is never written to storage -- not to a keychain, a keystore, a
-credential manager or a file -- so it never survives a restart (RAPP v26.11.2
-section 11 item 2).
-
-Reusable retention is allowed only when the PIN1 retry counter is at its
-limit. The probe that precedes every authentication operation, whether or not
-the operation will carry the PIN, decides it anew: a probe reading five tries
-left, or PIN1 verified in session, permits holding; any other reading destroys
-the held value before the card is commanded, and a freshly entered PIN1 is held
-only under such a probe. A verified answer carries no count and still proves a
-full counter: a successful VERIFY sets the counter to its limit and the flag,
-a failed VERIFY or CHANGE REFERENCE DATA decrements the counter and clears the
-flag, and a successful CHANGE REFERENCE DATA or RESET RETRY COUNTER sets the
-counter to its limit with the flag cleared (FINEID S1 v4.2 sections 3.5, 3.11
-and 3.12). The held entry is bound to the complete card token identifier and the PIN1
-authentication role. Its capability excludes PIN
-management, PIN2, and qualified-signature operations.
-
-Use is destructive checkout:
-
-1. atomically remove the entry from the held state;
-2. attempt one credential operation; and
-3. restore it after the card confirms success, or after a transport failure
-   or an unanswered command once the retry counter shows the card did not
-   refuse it.
-
-Dropping an in-flight checkout or losing the caller destroys the value rather
-than resurrecting it. NFC glitches are common and are not removal, so a
-transport failure keeps the value; the retry counter read before the next use
-decides: a counter below the one read before the failed attempt means the card
-refused the PIN, and the value is destroyed instead of sent again.
-
-## A locked phone serves nothing
-
-A phone that holds the card for a paired computer (RAPP) performs no
-credential operation while its lock screen is up, whatever secures the
-screen: no login with the held PIN 1, no PIN 1 or PIN 2 prompt, no
-signature. To an ordinary person a locked phone is locked from any use,
-and locking it in a hurry must also stop the card. The identity, the
-pairing and the held PIN 1 stay: a lock is not an invalidation event.
-The request is shown on the lock screen, naming the computer and the
-action, and the computer is told (`operation.progress` event
-`waiting_for_unlock`, RAPP v26.11.2 section 8.2 item 3) so it can say
-"unlock your phone" instead of a silent wait. Unlocking continues the
-request: a held PIN 1 signs with no prompt, a PIN 2 request opens its
-consent screen. A card command already on the wire when the phone locks
-runs to its answer, so the holder who approved and then locked the phone
-gets the result and the card is never left half-way. A phone with no
-lock screen configured is never locked; that is the holder's choice and
-not policed.
+A locked RAPP phone performs no credential operations (no held PIN1, no
+prompts, no signing). Locking does not invalidate held PIN1 or pairing;
+the lock screen shows the requesting computer/action and sends
+`waiting_for_unlock` (RAPP v26.11.8 §8.2 item 3). Unlocking resumes the
+request. Commands already on the wire finish normally. A phone with no
+lock screen configured is not policed.
 
 ## Mandatory invalidation
 
-Held PIN1 is destroyed on:
+Destroy held PIN1 immediately on:
+- card removal, token-ID mismatch, or PC/SC insertion/removal count
+  change;
+- wrong, blocked, or malformed PIN response, or decremented retry count;
+- process exit, device restart, user clear, or forgotten RAPP identity
+  (computer holds only a logged-in flag, never PIN1);
+- any probe reporting anything other than the card profile's full retry
+  limit or PIN1 verified.
 
-- card removal -- the card leaving the reader, or its holder removing it from
-  the phone -- and token-identifier mismatch; on a PC/SC reader a card that
-  left and came back between two uses is seen through the reader's card
-  insertion and removal count, read in the card session of every use and
-  compared with the count read when the card accepted the value;
-- a wrong, blocked or malformed PIN response, or a retry counter that went
-  down;
-- process exit, device restart, or the user clearing it;
-- the phone forgetting the card's identity. The computer side of a RAPP
-  pairing holds no PIN 1 for a remote card: the phone reports its own
-  PIN 1 state and the computer keeps only a logged-in flag, which goes
-  with the slot when the pairing is forgotten; and
-- a probe reporting anything but five tries left or PIN1 verified: a lower
-  count, a blocked PIN, or no readable state.
+Negative memory of card-rejected candidates may keep only a keyed,
+constant-time-comparable fingerprint bound to full card ID and PIN role
+in process memory (never persisted or reversible).
 
-PIN2 is never held between operations, so it has nothing to invalidate.
+## Card Access Number (CAN) custody
 
-Process-lifetime memory of card-rejected candidates may retain only a keyed,
-constant-time-comparable fingerprint bound to the full card identifier and PIN
-role. It must not retain the PIN or a reversible value. This negative memory is
-not persisted.
+Citizen-card CAN (6 digits, ICAO Doc 9303 Part 5 §3.2.3) is a secret
+against contactless radio-range attackers:
+- Never display back a stored CAN, log it (digits or length), or send it
+  over any network/report/export. UI entry fields hide it by default
+  (with a reveal control while typing); CLI is echo-off.
+- `Can` is non-clonable, zeroizing, redacted, with no raw accessor.
+- May be stored across sessions **only** in OS secure credential storage
+  (Keychain, DPAPI, Android Keystore, desktop Secret Service) — never
+  plain files, prefs, or env vars. Storage happens upstream of the
+  border; reads re-enter through `UnvalidatedCan` / `Can::reconstruct`.
+- Org-card PACE uses PIN1/PIN2 (4–12 digits) as a PIN role type, never
+  `Can`, and is never stored.
 
-## Card Access Number custody
+## Representation and transport (release gates)
 
-The CAN is a secret, handled like PIN 1, PIN 2, the PUK and the activation
-PIN. Printed on the face of a citizen card, it authenticates the terminal's
-visual access to the card, not the user, and a wrong value costs a failed
-PACE handshake, not a retry counter. Its threat model is the contactless
-attacker in radio range without sight of the card, for whom a software
-leak (a log line, a trace, a crash report, a field on screen) is the only
-route to the value. Custody therefore applies in full:
-
-- the CAN is never displayed back to the user: no screen, field, status
-  line or command output shows a stored or entered CAN; a row may state
-  in words that a CAN is stored;
-- it is never logged in any build, neither its digits nor its length;
-- it never travels over a network: no RAPP message, diagnostic report,
-  export or crash report carries it;
-- entry fields hide it by default, with a reveal control while typing,
-  like the PIN fields; CLI entry is echo-off; and
-- `Can` is non-clonable, zeroizing, redacted, and exports no raw value.
-
-A citizen card's CAN is six digits (ICAO Doc 9303 Part 5 section 3.2.3).
-On an organization card the access number is PIN 1 or PIN 2, four to
-twelve digits: PACE opens with the PIN (see [PACE](../reference/pace.md)),
-the value is a PIN role type, never a `Can`, and it follows the PIN
-custody above. It is never stored.
-
-A citizen card's CAN is stored but secret: a client may remember it
-across sessions so the holder does not retype it, only in the platform's
-secure credential storage (a keychain, a DPAPI-protected store, an
-Android Keystore-backed store, the desktop secret service), never in a
-plain file, a preference store or an environment variable. Persistence
-happens upstream of the border, never through it: the input surface that
-collected the digits stores its own copy at collection time, and a
-secure-store read is another input surface -- its bytes re-enter through
-`UnvalidatedCan` and `Can::reconstruct`, which rejects a corrupted or
-foreign value. The sealed type never grows an export path to serve
-storage; a client that needs the digits at some point keeps them upstream
-of that point.
-
-## Representation and transport
-
-- Secret fields are private and zeroize on drop.
-- PIN role types do not implement `Clone`, `Copy`, serialization, or raw
-  `Debug`.
-- Errors carry shape and state, never a rejected byte or credential value.
-- A credential APDU is a separate zeroizing type, consumed by a transport API
-  that cannot replay it.
-- APDU tracing classifies and redacts before any hexadecimal formatting or sink
-  call.
-- UI entry of a PIN, the PUK, the activation PIN or the CAN uses an
-  operating-system secure text field, hidden by default. CLI entry is
-  echo-off and reads from a terminal, never argv or the environment.
-
-These rules are release gates, not best-effort guidance.
+- Private fields, zeroize on drop; no `Clone`, `Copy`, serialization, or
+  raw `Debug` on PIN/CAN types.
+- Errors report shape/state only, never rejected bytes or lengths.
+- Credential APDUs are separate zeroizing types consumed by a
+  non-replaying transport API; APDU tracing redacts before hex
+  formatting.
+- UI uses OS secure text fields; CLI reads echo-off from a terminal,
+  never argv or env.

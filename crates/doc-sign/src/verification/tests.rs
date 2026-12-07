@@ -6,8 +6,8 @@
 use super::{
     AnchorRole, ArchiveForm, CertificationPath, DocumentChange, DocumentFailure, DocumentFile,
     DocumentReport, GrantedPeriod, Indeterminate, Revision, Revocation, SignatureOutcome,
-    SignatureReport, SignatureRow, SignerIdentity, TimestampReport, TrustAnchor, TrustAnchors,
-    UnsupportedProfile, UnsupportedSignature, Verdict, exactly, verify,
+    SignatureReport, SignatureRow, SignerIdentity, TimestampAuthority, TimestampReport,
+    TrustAnchor, TrustAnchors, UnsupportedProfile, UnsupportedSignature, Verdict, exactly, verify,
 };
 use crate::asic::DataObject;
 use crate::cades::{DigestAlgorithm, SignatureAlgorithm, SignerParameters, SigningTime};
@@ -186,6 +186,8 @@ struct World {
     issued_signer: Vec<u8>,
     /// RSA signer issued by the root.
     rsa_signer: Vec<u8>,
+    /// Time-stamping root key.
+    tsa_root_key: TestKey,
     /// Time-stamping root.
     tsa_root: Vec<u8>,
     /// TSA key.
@@ -306,6 +308,7 @@ impl World {
             intermediate_key,
             signer_key,
             rsa_key,
+            tsa_root_key,
             tsa_key,
         }
     }
@@ -1180,7 +1183,8 @@ fn an_unsupported_signature_is_its_own_row_and_blocks_the_document() {
     let twice = placeholder.finish(&cms(&parts)).expect("fits");
     let report = world.verify(twice).expect("report");
     let [first, second] = exactly(report.rows(), "two signatures");
-    assert_eq!(first.verdict(), UNCONFIRMED_REVOCATION);
+    assert_eq!(first.verdict(), Verdict::NotValid);
+    assert!(!judged(first).document_intact());
     assert!(matches!(
         second.outcome(),
         SignatureOutcome::Unsupported {
@@ -3292,6 +3296,223 @@ fn an_added_annotation_is_a_change_after_signing() {
     assert!(!signature.document_intact());
 }
 
+/// The object number of the first signature dictionary in `pdf`.
+fn signature_object_number(pdf: &[u8]) -> u32 {
+    let index = crate::pades::index::PdfIndex::parse(pdf).expect("indexes");
+    (1..next_object(pdf))
+        .find(|number| {
+            index.object_body(*number).is_some_and(|body| {
+                body.windows(b"/ByteRange".len())
+                    .any(|w| w == b"/ByteRange")
+            })
+        })
+        .expect("a signature dictionary")
+}
+
+/// `pdf` with `body` appended as annotation `number`, and `extra`
+/// objects after it.
+fn with_annotation(pdf: &[u8], number: u32, body: &str, extra: &[(u32, &str)]) -> Vec<u8> {
+    let page = edited(
+        &newest_body(pdf, PAGE_OBJECT),
+        "/Annots [",
+        &format!("/Annots [{number} 0 R "),
+    );
+    let mut objects: Vec<(u32, Vec<u8>)> =
+        vec![(number, body.as_bytes().to_vec()), (PAGE_OBJECT, page)];
+    objects.extend(extra.iter().map(|(n, text)| (*n, text.as_bytes().to_vec())));
+    let borrowed: Vec<(u32, &[u8])> = objects.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+    crate::testkit::incremental_update(pdf, &borrowed)
+}
+
+#[test]
+fn an_added_signature_widget_reusing_the_signed_value_is_a_change() {
+    let world = World::new();
+    let signed = world.pdf(Signer::Direct, Stamp::None, &ValidationMaterial::default());
+    let value = signature_object_number(&signed);
+    let widget = format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Sig /T (Spoof) /V {value} 0 R /Rect [0 0 595 842] >>"
+    );
+    let annotated = with_annotation(&signed, next_object(&signed), &widget, &[]);
+    let signature = first_signature(&world, annotated);
+    assert!(matches!(
+        signature.revision(),
+        Revision::ChangedAfterSigning(_)
+    ));
+    assert!(!signature.document_intact());
+    assert!(!signature.is_valid());
+}
+
+#[test]
+fn an_added_widget_with_a_stub_signature_and_full_page_appearance_is_a_change() {
+    let world = World::new();
+    let signed = world.pdf(Signer::Direct, Stamp::None, &ValidationMaterial::default());
+    let widget = next_object(&signed);
+    let stub = widget + 1;
+    let drawn = widget + 2;
+    let body = format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Sig /V {stub} 0 R /Rect [0 0 595 842] /AP << /N {drawn} 0 R >> >>"
+    );
+    let stub_body = "<< /Type /Sig >>";
+    let form =
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 595 842] /Length 4 >>\nstream\nq Q\nendstream";
+    let annotated = with_annotation(&signed, widget, &body, &[(stub, stub_body), (drawn, form)]);
+    let signature = first_signature(&world, annotated);
+    assert!(matches!(
+        signature.revision(),
+        Revision::ChangedAfterSigning(_)
+    ));
+    assert!(!signature.document_intact());
+}
+
+#[test]
+fn doc_mdp_no_changes_refuses_a_second_signature_but_admits_a_timestamp() {
+    let world = World::new();
+    let catalog = edited(
+        &newest_body(&minimal_pdf(), CATALOG_OBJECT),
+        "/Type /Catalog",
+        "/Type /Catalog /Perms << /DocMDP << /Type /Sig /P 1 >> >>",
+    );
+    let certified =
+        crate::testkit::incremental_update(&minimal_pdf(), &[(CATALOG_OBJECT, &catalog)]);
+    let signed = world.sign_pdf(
+        certified,
+        Signer::Direct,
+        Stamp::None,
+        &ValidationMaterial::default(),
+    );
+    let stamped = with_document_timestamp(&world, &signed);
+    let signature = first_signature(&world, stamped);
+    assert_eq!(signature.revision(), Revision::LaterRevisionsHarmless);
+    let twice = world.sign_pdf(
+        signed,
+        Signer::Rsa,
+        Stamp::None,
+        &ValidationMaterial::default(),
+    );
+    let spoiled = first_signature(&world, twice);
+    assert!(matches!(
+        spoiled.revision(),
+        Revision::ChangedAfterSigning(_)
+    ));
+}
+
+#[test]
+fn doc_mdp_no_changes_is_read_through_a_reference() {
+    let world = World::new();
+    let catalog = edited(
+        &newest_body(&minimal_pdf(), CATALOG_OBJECT),
+        "/Type /Catalog",
+        &format!("/Type /Catalog /Perms << /DocMDP {ADDED_OBJECT} 0 R >>"),
+    );
+    let certified = crate::testkit::incremental_update(
+        &minimal_pdf(),
+        &[
+            (ADDED_OBJECT, b"<< /Type /Sig /P 1 >>"),
+            (CATALOG_OBJECT, &catalog),
+        ],
+    );
+    let signed = world.sign_pdf(
+        certified,
+        Signer::Direct,
+        Stamp::None,
+        &ValidationMaterial::default(),
+    );
+    let twice = world.sign_pdf(
+        signed,
+        Signer::Rsa,
+        Stamp::None,
+        &ValidationMaterial::default(),
+    );
+    let spoiled = first_signature(&world, twice);
+    assert!(
+        matches!(spoiled.revision(), Revision::ChangedAfterSigning(_)),
+        "an indirectly held /P 1 still refuses a second signature"
+    );
+}
+
+#[test]
+fn an_appended_copy_of_a_signed_dictionary_cannot_pass_for_a_new_signature() {
+    let world = World::new();
+    let signed = signed_with_lists(&world);
+    let copied = newest_body(&signed, signature_object_number(&signed));
+    let node = next_object(&signed);
+    let copy = node + 1;
+    let drawn = node + 2;
+    let widget = format!(
+        "<< /Type /Annot /Subtype /Widget /FT /Sig /T (Copy) /V {copy} 0 R \
+         /Rect [0 0 40 20] /AP << /N {drawn} 0 R >> >>"
+    );
+    let form =
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 40 20] /Length 4 >>\nstream\nq Q\nendstream";
+    let fields = edited(
+        &newest_body(&signed, FIELDS_OBJECT),
+        "]",
+        &format!("{node} 0 R]"),
+    );
+    let annots = edited(
+        &newest_body(&signed, ANNOTS_OBJECT),
+        "]",
+        &format!("{node} 0 R]"),
+    );
+    let updated = crate::testkit::incremental_update(
+        &signed,
+        &[
+            (node, widget.as_bytes()),
+            (copy, &copied),
+            (drawn, form.as_bytes()),
+            (FIELDS_OBJECT, &fields),
+            (ANNOTS_OBJECT, &annots),
+        ],
+    );
+    assert!(
+        world.verify(updated).is_err(),
+        "a copy keeps the old /Contents hole and is refused before it can bind"
+    );
+}
+
+#[test]
+fn doc_mdp_iso_standard_sig_ref_refuses_a_second_signature() {
+    let world = World::new();
+    let sig_obj = ADDED_OBJECT;
+    let ref_obj = ADDED_OBJECT + 1;
+    let params_obj = ADDED_OBJECT + 2;
+    let catalog = edited(
+        &newest_body(&minimal_pdf(), CATALOG_OBJECT),
+        "/Type /Catalog",
+        &format!("/Type /Catalog /Perms << /DocMDP {sig_obj} 0 R >>"),
+    );
+    let sig_body = format!("<< /Type /Sig /Reference [{ref_obj} 0 R] >>");
+    let ref_body =
+        format!("<< /Type /SigRef /TransformMethod /DocMDP /TransformParams {params_obj} 0 R >>");
+    let params_body = "<< /Type /TransformParams /P 1 >>";
+    let certified = crate::testkit::incremental_update(
+        &minimal_pdf(),
+        &[
+            (sig_obj, sig_body.as_bytes()),
+            (ref_obj, ref_body.as_bytes()),
+            (params_obj, params_body.as_bytes()),
+            (CATALOG_OBJECT, &catalog),
+        ],
+    );
+    let signed = world.sign_pdf(
+        certified,
+        Signer::Direct,
+        Stamp::None,
+        &ValidationMaterial::default(),
+    );
+    let twice = world.sign_pdf(
+        signed,
+        Signer::Rsa,
+        Stamp::None,
+        &ValidationMaterial::default(),
+    );
+    let spoiled = first_signature(&world, twice);
+    assert!(
+        matches!(spoiled.revision(), Revision::ChangedAfterSigning(_)),
+        "ISO 32000-1 /Reference array /P 1 refuses a second signature"
+    );
+}
+
 #[test]
 fn an_archive_attribute_holding_two_values_is_invalid() {
     let world = World::new();
@@ -4087,4 +4308,449 @@ fn a_live_lookup_asks_nothing_for_an_unanchored_chain() {
     let live = super::live::live_revocation_from(only(&report), &strangers, day(NOW), &source);
     assert_eq!(live, Revocation::Unavailable);
     assert_eq!(source.ocsp_asked.get(), 0);
+}
+
+/// The archive construction of a container or CMS signature, as the signing service
+/// assembles it after the card signed: the issued signer over the note,
+/// a signature timestamp from the world's authority, the LT material,
+/// then the archive timestamp `obtain` answers with over the digest of
+/// [`crate::document::DocumentPlan::archive_input`].
+fn container_archived_by(
+    world: &World,
+    format: Format,
+    obtain: impl FnOnce(
+        &[u8],
+    ) -> Result<
+        crate::timestamp::VerifiedTimestampToken,
+        crate::service::SignErrorKind,
+    >,
+) -> Result<Vec<u8>, crate::service::SignErrorKind> {
+    let (key, der) = world.signer(Signer::Issued);
+    let owned = OwnedCert::from_der(der).expect("signer parses");
+    let certificate = owned.view();
+    let parameters = SignerParameters {
+        certificate: &certificate,
+        digest_algorithm: DigestAlgorithm::Sha256,
+        signature_algorithm: SignatureAlgorithm::EcdsaSha256,
+        signing_time: Some(SIGNING_TIME),
+    };
+    let planned = plan(
+        format,
+        note_objects(),
+        &parameters,
+        &SignatureMetadata::default(),
+    )
+    .expect("plans");
+    let signature = key.sign_raw(planned.to_be_signed());
+    let imprint = planned
+        .timestamp_digest(&parameters, &signature, DigestAlgorithm::Sha256)
+        .expect("timestamp digest");
+    let timestamps: Vec<Vec<u8>> = world.token(Stamp::Anchored, &imprint).into_iter().collect();
+    let material = world.lt_material(None);
+    let input = planned
+        .archive_input(&parameters, &signature, &timestamps, &material)
+        .expect("a container archives");
+    crate::service::archived_container(
+        planned,
+        &parameters,
+        &signature,
+        &timestamps,
+        &material,
+        &input,
+        obtain,
+    )
+}
+
+/// `archive`'s token over `digest`, verified as the service verifies an
+/// authority's answer.
+fn archive_answer(
+    archive: &ArchiveAuthority,
+    digest: &[u8],
+) -> crate::timestamp::VerifiedTimestampToken {
+    let token = timestamp_token(
+        &archive.tsa,
+        &archive.key,
+        DigestAlgorithm::Sha256,
+        digest,
+        day(ARCHIVED),
+    );
+    crate::timestamp::verify_token(&token, |_algorithm| digest.to_vec()).expect("token verifies")
+}
+
+/// Every format but `PAdES` signed at LTA verifies with its archive
+/// timestamp anchored, and stands on it once the signature timestamp's
+/// authority is no longer trusted: for `ASiC-E` (`ETSI EN 319 162-1`
+/// V1.1.1 clause 4.4.5) an `xadesv141:ArchiveTimeStamp` for `XAdES`
+/// (`ETSI EN 319 132-1` V1.3.1 clause 5.5.2.3) and an
+/// `ASiCArchiveManifest` for `CAdES` (annex A.7); for a CMS signature,
+/// attached or detached, an `archive-time-stamp-v3` (`ETSI EN 319
+/// 122-1` V1.3.1 clause 5.5.3).
+#[test]
+fn every_format_signed_at_lta_stands_on_its_archive_timestamp() {
+    let world = World::new();
+    let archive = ArchiveAuthority::new();
+    for (format, form) in [
+        (Format::AsicEXades, ArchiveForm::Xades),
+        (Format::AsicECades, ArchiveForm::AsicArchiveManifest),
+        (Format::Cades, ArchiveForm::CadesV3),
+        (Format::CadesDetached, ArchiveForm::CadesV3),
+    ] {
+        let signed = container_archived_by(&world, format, |digest| {
+            Ok(archive_answer(&archive, digest))
+        })
+        .expect("archived");
+        let file = if format == Format::CadesDetached {
+            DocumentFile::detached_cms(signed, NOTE.to_vec())
+        } else {
+            DocumentFile::from_file(signed)
+        }
+        .expect("a known shape");
+        let report = verify(&file, &archive.anchors(&world), day(EXPIRED)).expect("report");
+        let signature = only(&report);
+        assert!(signature.document_intact(), "{format:?}");
+        assert!(signature.signature_valid(), "{format:?}");
+        assert_eq!(
+            kinds(signature.timestamps()),
+            [Kind::Claimed(day(STAMPED))],
+            "{format:?}"
+        );
+        assert_eq!(
+            archive_kinds(signature),
+            [(form, Kind::Anchored(day(ARCHIVED)))],
+            "{format:?}"
+        );
+        assert_eq!(
+            signature.proof_of_existence(),
+            Some(day(ARCHIVED)),
+            "{format:?}"
+        );
+        assert!(signature.chain_verified(), "{format:?}");
+    }
+}
+
+/// The `XAdES` archive timestamp is the last unsigned signature
+/// property, after the evidence it covers, in the 1.4.1 namespace
+/// (`ETSI EN 319 132-1` V1.3.1 clause 6.3 table 2).
+#[test]
+fn the_xades_archive_timestamp_follows_the_evidence_it_covers() {
+    let world = World::new();
+    let archive = ArchiveAuthority::new();
+    let container = container_archived_by(&world, Format::AsicEXades, |digest| {
+        Ok(archive_answer(&archive, digest))
+    })
+    .expect("archived");
+    let read = super::asic::AsicContainer::parse(&container).expect("reads");
+    let [file] = exactly(read.xades_signature_files(), "one signature file");
+    let document = core::str::from_utf8(file.content()).expect("utf-8");
+    let open = format!("<xadesv141:ArchiveTimeStamp xmlns:xadesv141=\"{NAMESPACE_XADES_141}\"");
+    assert_eq!(document.matches(&open).count(), 1, "{document}");
+    let at = document.find(&open).expect("present");
+    for earlier in [
+        "</xades:SignatureTimeStamp>",
+        "</xades:CertificateValues>",
+        "</xades:RevocationValues>",
+    ] {
+        assert!(
+            document.find(earlier).is_some_and(|end| end < at),
+            "{earlier}"
+        );
+    }
+    assert!(
+        document[at..].starts_with(&open)
+            && document[at..]
+                .split_once("</xadesv141:ArchiveTimeStamp>\n")
+                .is_some_and(|(_, rest)| rest.starts_with("</xades:UnsignedSignatureProperties>")),
+        "nothing follows the archive timestamp"
+    );
+}
+
+/// An archive manifest whose digest is not its entry's leaves its token
+/// proving nothing, though the token imprints the manifest it sits by.
+#[test]
+fn an_archive_manifest_whose_digest_does_not_hold_is_invalid() {
+    let world = World::new();
+    let archive = ArchiveAuthority::new();
+    let (key, der) = world.signer(Signer::Issued);
+    let owned = OwnedCert::from_der(der).expect("signer parses");
+    let certificate = owned.view();
+    let parameters = SignerParameters {
+        certificate: &certificate,
+        digest_algorithm: DigestAlgorithm::Sha256,
+        signature_algorithm: SignatureAlgorithm::EcdsaSha256,
+        signing_time: Some(SIGNING_TIME),
+    };
+    let planned = plan(
+        Format::AsicECades,
+        note_objects(),
+        &parameters,
+        &SignatureMetadata::default(),
+    )
+    .expect("plans");
+    let signature = key.sign_raw(planned.to_be_signed());
+    let material = world.lt_material(None);
+    let mut manifest = planned
+        .archive_input(&parameters, &signature, &[], &material)
+        .expect("a container archives");
+    let value = "<ds:DigestValue>";
+    let at = String::from_utf8_lossy(&manifest)
+        .find(value)
+        .expect("a digest")
+        + value.len();
+    manifest[at] = if manifest[at] == b'A' { b'B' } else { b'A' };
+    let token = archive.token(&manifest);
+    let container = planned
+        .finish_archived(&parameters, &signature, &[], &material, &manifest, &token)
+        .expect("finishes");
+    let report = verify_expired(container, &archive.anchors(&world));
+    assert_eq!(
+        archive_kinds(only(&report)),
+        [(
+            ArchiveForm::AsicArchiveManifest,
+            Kind::Invalid(TimestampError::Malformed(
+                "an archive manifest digest does not match its entry"
+            ))
+        )]
+    );
+}
+
+/// A release build that cannot have the archive timestamp assembles
+/// nothing: the refusal is the result, and there are no bytes to save.
+#[test]
+fn a_signature_whose_archive_timestamp_is_refused_is_not_assembled() {
+    let world = World::new();
+    for format in [
+        Format::AsicEXades,
+        Format::AsicECades,
+        Format::Cades,
+        Format::CadesDetached,
+    ] {
+        let refused = container_archived_by(&world, format, |_digest| {
+            Err(crate::service::SignErrorKind::Timestamp(
+                "every authority declined".to_owned(),
+            ))
+        });
+        assert!(
+            matches!(refused, Err(crate::service::SignErrorKind::Timestamp(_))),
+            "{format:?}"
+        );
+    }
+}
+
+#[test]
+fn a_post_dated_future_timestamp_is_claimed_and_does_not_prove_existence() {
+    let world = World::new();
+    let (key, der) = world.signer(Signer::Direct);
+    let owned = OwnedCert::from_der(der).expect("signer parses");
+    let certificate = owned.view();
+    let parameters = SignerParameters {
+        certificate: &certificate,
+        digest_algorithm: DigestAlgorithm::Sha256,
+        signature_algorithm: SignatureAlgorithm::EcdsaSha256,
+        signing_time: Some(SIGNING_TIME),
+    };
+    let planned = plan(
+        Format::Pades,
+        vec![DataObject {
+            name: PDF_NAME.to_owned(),
+            mime_type: PDF_TYPE.to_owned(),
+            content: minimal_pdf(),
+        }],
+        &parameters,
+        &SignatureMetadata::default(),
+    )
+    .expect("plans");
+    let signature = key.sign_raw(planned.to_be_signed());
+    let imprint = planned
+        .timestamp_digest(&parameters, &signature, DigestAlgorithm::Sha256)
+        .expect("timestamp digest");
+
+    // Token generated on day 25, while verification `now` is day 20.
+    let future_token = timestamp_token(
+        &world.tsa,
+        &world.tsa_key,
+        DigestAlgorithm::Sha256,
+        &imprint,
+        day(25),
+    );
+    let pdf = planned
+        .finish(
+            &parameters,
+            &signature,
+            &[future_token],
+            &ValidationMaterial::default(),
+        )
+        .expect("finishes");
+
+    let report = world.verify(pdf).expect("report");
+    let signature = only(&report);
+    assert_eq!(kinds(signature.timestamps()), [Kind::Claimed(day(25))]);
+    assert_eq!(
+        signature.proof_of_existence(),
+        None,
+        "post-dated token cannot establish proof of existence"
+    );
+    assert_eq!(
+        signature.validation_time(),
+        day(NOW),
+        "validation falls back to caller clock"
+    );
+}
+
+#[test]
+fn ca_issued_tsa_without_ocsp_no_check_requires_good_revocation() {
+    let world = World::new();
+    // TSA certificate without ocsp_no_check, issued by TSA root
+    let tsa_without_nocheck = certificate(
+        &spec(
+            TSA_SERIAL,
+            TSA,
+            TSA_ROOT,
+            refineid_cms::testkit::timestamping_extensions_without_no_check(),
+        ),
+        &world.tsa_key,
+        &world.tsa_root_key,
+    );
+
+    let (key, der) = world.signer(Signer::Direct);
+    let owned = OwnedCert::from_der(der).expect("signer parses");
+    let certificate = owned.view();
+    let parameters = SignerParameters {
+        certificate: &certificate,
+        digest_algorithm: DigestAlgorithm::Sha256,
+        signature_algorithm: SignatureAlgorithm::EcdsaSha256,
+        signing_time: Some(SIGNING_TIME),
+    };
+    let planned = plan(
+        Format::Pades,
+        vec![DataObject {
+            name: PDF_NAME.to_owned(),
+            mime_type: PDF_TYPE.to_owned(),
+            content: minimal_pdf(),
+        }],
+        &parameters,
+        &SignatureMetadata::default(),
+    )
+    .expect("plans");
+    let signature = key.sign_raw(planned.to_be_signed());
+    let imprint = planned
+        .timestamp_digest(&parameters, &signature, DigestAlgorithm::Sha256)
+        .expect("timestamp digest");
+
+    let token = timestamp_token(
+        &tsa_without_nocheck,
+        &world.tsa_key,
+        DigestAlgorithm::Sha256,
+        &imprint,
+        day(STAMPED),
+    );
+
+    // Case 1: No revocation evidence for TSA -> Revocation::Unavailable -> Claimed
+    let pdf_unavailable = planned
+        .finish(
+            &parameters,
+            &signature,
+            core::slice::from_ref(&token),
+            &ValidationMaterial::default(),
+        )
+        .expect("finishes");
+    let report_unavailable = world.verify(pdf_unavailable).expect("report");
+    let sig_unavailable = only(&report_unavailable);
+    assert_eq!(
+        kinds(sig_unavailable.timestamps()),
+        [Kind::Claimed(day(STAMPED))],
+        "TSA certificate without ocsp_no_check and with unavailable revocation must be Claimed"
+    );
+    assert_eq!(sig_unavailable.proof_of_existence(), None);
+
+    // Case 2: Good OCSP response for TSA provided in ValidationMaterial -> Anchored
+    let tsa_ocsp = world.ocsp(
+        &world.tsa_root,
+        TSA_ROOT,
+        &world.tsa_root_key,
+        TSA_SERIAL,
+        None,
+        ANSWERED,
+    );
+    let mut material_good = ValidationMaterial::default();
+    material_good.ocsp_responses.push(tsa_ocsp);
+
+    let planned_again = plan(
+        Format::Pades,
+        vec![DataObject {
+            name: PDF_NAME.to_owned(),
+            mime_type: PDF_TYPE.to_owned(),
+            content: minimal_pdf(),
+        }],
+        &parameters,
+        &SignatureMetadata::default(),
+    )
+    .expect("plans");
+    let signature_again = key.sign_raw(planned_again.to_be_signed());
+    let pdf_good = planned_again
+        .finish(&parameters, &signature_again, &[token], &material_good)
+        .expect("finishes");
+    let report_good = world.verify(pdf_good).expect("report");
+    let sig_good = only(&report_good);
+    assert_eq!(
+        kinds(sig_good.timestamps()),
+        [Kind::Anchored(day(STAMPED))],
+        "TSA certificate without ocsp_no_check and with good revocation must be Anchored"
+    );
+    assert_eq!(sig_good.proof_of_existence(), Some(day(STAMPED)));
+}
+
+struct TsaOcspSource(Vec<u8>);
+
+impl super::live::AnswerSource for TsaOcspSource {
+    fn ocsp(&self, _url: &crate::uri::Uri, _request: &[u8]) -> Option<Vec<u8>> {
+        Some(self.0.clone())
+    }
+
+    fn crl(&self, _url: &crate::uri::Uri) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+#[test]
+fn live_tsa_revocation_checks_authority_responders() {
+    let world = World::new();
+    let tsa_without_nocheck = certificate(
+        &spec(
+            TSA_SERIAL,
+            TSA,
+            TSA_ROOT,
+            vec![
+                refineid_cms::testkit::extended_key_usage(
+                    refineid_cms::oid::known::KP_TIME_STAMPING,
+                ),
+                crate::testkit::ocsp_access(&[OCSP_FIRST]),
+            ],
+        ),
+        &world.tsa_key,
+        &world.tsa_root_key,
+    );
+    let tsa_cert = OwnedCert::from_der(&tsa_without_nocheck).expect("tsa parses");
+    let root_cert = OwnedCert::from_der(&world.tsa_root).expect("root parses");
+    let authority = TimestampAuthority {
+        signer: tsa_cert,
+        chain: CertificationPath::Anchored(vec![root_cert]),
+    };
+    let ocsp = world.ocsp(
+        &world.tsa_root,
+        TSA_ROOT,
+        &world.tsa_root_key,
+        TSA_SERIAL,
+        None,
+        NOW,
+    );
+    let source = TsaOcspSource(ocsp);
+    let anchors = TrustAnchors::new(vec![anchor(&world.tsa_root, AnchorRole::TimeStamping)]);
+    let status = super::live::live_tsa_revocation_from(
+        &authority,
+        &anchors,
+        day(STAMPED),
+        day(NOW),
+        &source,
+    );
+    assert!(matches!(status, Revocation::Good { .. }));
 }

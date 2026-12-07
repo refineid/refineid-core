@@ -14,7 +14,8 @@
 
 //! Slot / token / object model over PC/SC.
 //!
-//! A FINEID token exposes one profile object ([`ObjectKind::Profile`],
+//! A FINEID or Estonian eID token exposes one profile object
+//! ([`ObjectKind::Profile`],
 //! handle [`OBJ_PROFILE`]) declaring that its certificates are readable
 //! without a login, the authentication certificate
 //! ([`ObjectKind::Certificate`], handle [`OBJ_CERTIFICATE`]), its
@@ -42,23 +43,26 @@ use std::io::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use refineid_apdu::CardTransport;
+use refineid_apdu::{Aid, CardTransport, StatusWord};
 #[cfg(feature = "pin-change")]
 use refineid_auth::PinManageOps as _;
 use refineid_auth::{
-    FlooredCredential, PinOps as _, PinSlot, PinStatus, RetryFloorRefusal, VerifyOutcome,
-    check_retry_floor, pin1_status_permits_reusable_cache,
+    AuthError, CardPinParameters, CredentialRole, FlooredCredential, PasswordLengthRange,
+    PinOps as _, PinReferenceScheme, PinSlot, PinStatus, RetryFloorRefusal, VerifyOutcome,
+    check_retry_floor_with_scheme, pin1_status_permits_reusable_cache,
 };
 use refineid_cms::container::{EcdsaP384, RsaPkcs1Sha256, Signature};
 use refineid_cms::x509::{
-    EcCurve, Name, OwnedCert, PublicKeyAlgorithm, SpkiDer, extract_rsa_public_key,
+    Certificate, EcCurve, Name, OwnedCert, PublicKeyAlgorithm, SpkiDer, extract_rsa_public_key,
 };
 use refineid_digest::{
     Md5, SHA256_LEN, SHA384_LEN, SHA512_LEN, Sha1, Sha224, Sha256, Sha384, Sha512,
 };
-use refineid_pcsc::{PcscBackend, PcscCard, ReaderAccessCap, ReaderBackend as _, ReaderId};
+use refineid_pcsc::{PcscBackend, ReaderAccessCap, ReaderBackend as _, ReaderId};
 use refineid_pkcs15::{
-    CertSlot, Pkcs15Ops as _, TokenSerial, derive_printed_serial, render_token_serial,
+    ApplicationLabel, CertSlot, ESTONIAN_EID_APPLICATION_LABEL, KeyReference, ObjectIdentifier,
+    Pkcs15Error, Pkcs15Ops as _, Pkcs15Path, TokenInfo, TokenSerial, derive_printed_serial,
+    render_token_serial,
 };
 
 use refineid_remote::{
@@ -70,23 +74,23 @@ use crate::pin_cache::PinSafetyCache;
 use crate::remote::{REMOTE_SIGN_DEADLINE, RemoteSignError, RemoteTokenSource, SessionCertificate};
 use crate::slot_kind::{RemoteSlotId, SlotKind};
 
-#[cfg(feature = "pin-change")]
 use crate::ck::CKR_PIN_LEN_RANGE;
 use crate::ck::{
     CK_CERTIFICATE_CATEGORY_AUTHORITY, CK_CERTIFICATE_CATEGORY_TOKEN_USER, CK_FALSE, CK_TRUE,
     CKA_ALWAYS_AUTHENTICATE, CKA_ALWAYS_SENSITIVE, CKA_CERTIFICATE_CATEGORY, CKA_CERTIFICATE_TYPE,
-    CKA_CLASS, CKA_DERIVE, CKA_EC_PARAMS, CKA_EC_POINT, CKA_ENCRYPT, CKA_EXTRACTABLE, CKA_ID,
-    CKA_ISSUER, CKA_KEY_TYPE, CKA_LABEL, CKA_LOCAL, CKA_MODIFIABLE, CKA_MODULUS, CKA_MODULUS_BITS,
-    CKA_NEVER_EXTRACTABLE, CKA_NSS_CERT_MD5_HASH, CKA_NSS_CERT_SHA1_HASH,
+    CKA_CLASS, CKA_DECRYPT, CKA_DERIVE, CKA_EC_PARAMS, CKA_EC_POINT, CKA_ENCRYPT, CKA_EXTRACTABLE,
+    CKA_ID, CKA_ISSUER, CKA_KEY_TYPE, CKA_LABEL, CKA_LOCAL, CKA_MODIFIABLE, CKA_MODULUS,
+    CKA_MODULUS_BITS, CKA_NEVER_EXTRACTABLE, CKA_NSS_CERT_MD5_HASH, CKA_NSS_CERT_SHA1_HASH,
     CKA_NSS_TRUST_CLIENT_AUTH, CKA_NSS_TRUST_CODE_SIGNING, CKA_NSS_TRUST_EMAIL_PROTECTION,
     CKA_NSS_TRUST_SERVER_AUTH, CKA_NSS_TRUST_STEP_UP_APPROVED, CKA_PRIVATE, CKA_PROFILE_ID,
     CKA_PUBLIC_EXPONENT, CKA_SENSITIVE, CKA_SERIAL_NUMBER, CKA_SIGN, CKA_SIGN_RECOVER, CKA_SUBJECT,
-    CKA_TOKEN, CKA_TRUSTED, CKA_UNWRAP, CKA_VALUE, CKA_VERIFY, CKA_WRAP, CKC_X_509, CKK_EC,
-    CKK_RSA, CKO_CERTIFICATE, CKO_NSS_TRUST, CKO_PRIVATE_KEY, CKO_PROFILE, CKO_PUBLIC_KEY,
-    CKP_PUBLIC_CERTIFICATES_TOKEN, CKR_DATA_INVALID, CKR_DATA_LEN_RANGE, CKR_DEVICE_ERROR,
-    CKR_MECHANISM_INVALID, CKR_OK, CKR_PIN_INCORRECT, CKR_PIN_LOCKED, CKR_SIGNATURE_INVALID,
-    CKR_SIGNATURE_LEN_RANGE, CKR_USER_NOT_LOGGED_IN, CKT_NSS_MUST_VERIFY_TRUST,
-    CKT_NSS_TRUSTED_DELEGATOR, CkAttributeType, CkBbool, CkObjectHandle, CkRv, CkTrust, CkUlong,
+    CKA_TOKEN, CKA_TRUSTED, CKA_UNWRAP, CKA_VALUE, CKA_VERIFY, CKA_VERIFY_RECOVER, CKA_WRAP,
+    CKC_X_509, CKK_EC, CKK_RSA, CKO_CERTIFICATE, CKO_NSS_TRUST, CKO_PRIVATE_KEY, CKO_PROFILE,
+    CKO_PUBLIC_KEY, CKP_PUBLIC_CERTIFICATES_TOKEN, CKR_DATA_INVALID, CKR_DATA_LEN_RANGE,
+    CKR_DEVICE_ERROR, CKR_MECHANISM_INVALID, CKR_OK, CKR_PIN_EXPIRED, CKR_PIN_INCORRECT,
+    CKR_PIN_LOCKED, CKR_SIGNATURE_INVALID, CKR_SIGNATURE_LEN_RANGE, CKR_USER_NOT_LOGGED_IN,
+    CKT_NSS_MUST_VERIFY_TRUST, CKT_NSS_TRUSTED_DELEGATOR, CkAttributeType, CkBbool, CkObjectHandle,
+    CkRv, CkTrust, CkUlong,
 };
 use crate::sign::{
     CardSignInput, DigestInfoHash, ECDSA_P384_SIGNATURE_BYTES, Mechanism, RSA3072_MODULUS_BITS,
@@ -272,6 +276,88 @@ impl AttrValue<'_> {
     }
 }
 
+/// Length of the Estonian isikukood: eleven ASCII digits.
+const ISIKUKOOD_CHARS: usize = 11;
+/// Length of the Finnish SATU/PEUIN: eight digits and a check character.
+const PEUIN_CHARS: usize = 9;
+/// Digits the Finnish SATU/PEUIN carries before its check character.
+const PEUIN_DIGITS: usize = 8;
+/// Prefix ETSI EN 319 412-1 section 5.1.3 gives a natural person's
+/// `serialNumber`: `PNO` (personal number), the ISO 3166-1 country code
+/// `EE`, and a hyphen (NAT-5.1.3-02, NAT-5.1.3-03).
+const SERIAL_NUMBER_PREFIX_ESTONIA: &str = "PNOEE-";
+
+/// The holder's personal code, as the certificate subject states it.
+///
+/// A value exists only as the result of
+/// [`PersonalCode::from_serial_number`] or
+/// [`PersonalCode::from_subject_common_name`], so the predicate is
+/// checked once at the certificate border.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PersonalCode(String);
+
+impl PersonalCode {
+    /// Take the code from the subject `serialNumber` attribute, the
+    /// authoritative carrier: Estonian certificates write `PNOEE-` and
+    /// the eleven-digit isikukood, Finnish certificates write the
+    /// nine-character SATU/PEUIN directly. A `PNOEE-` prefix admits
+    /// only an eleven-digit isikukood; returns `None` for any other
+    /// shape, so the common name remains the fallback.
+    fn from_serial_number(value: &str) -> Option<Self> {
+        let trimmed = value.trim();
+        if let Some(code) = trimmed.strip_prefix(SERIAL_NUMBER_PREFIX_ESTONIA) {
+            Self::is_isikukood(code).then(|| Self(code.to_owned()))
+        } else {
+            Self::from_code(trimmed)
+        }
+    }
+
+    /// Take the last identifier of the subject common name, for a
+    /// certificate whose `serialNumber` carries no holder code.
+    ///
+    /// The Estonian form separates surname, given names and code with
+    /// commas (`SN,GN,CODE`, GED24035 section 9); the FINEID form uses
+    /// spaces (`SN GN CODE`, DVV S1 v4.0). Its code is the SATU/PEUIN,
+    /// not the eleven-character HETU (PIC).
+    fn from_subject_common_name(common_name: &str) -> Option<Self> {
+        let trimmed = common_name.trim_end_matches([',', ' ']);
+        Self::from_code(trimmed.rsplit([',', ' ']).next()?)
+    }
+
+    /// Eleven ASCII digits (Estonian isikukood).
+    fn is_isikukood(code: &str) -> bool {
+        let bytes = code.as_bytes();
+        bytes.len() == ISIKUKOOD_CHARS && bytes.iter().all(u8::is_ascii_digit)
+    }
+
+    /// Eight ASCII digits followed by one ASCII alphanumeric check
+    /// character (Finnish SATU/PEUIN).
+    fn is_peuin(code: &str) -> bool {
+        let bytes = code.as_bytes();
+        match bytes.split_last() {
+            Some((check, digits)) => {
+                bytes.len() == PEUIN_CHARS
+                    && digits.len() == PEUIN_DIGITS
+                    && digits.iter().all(u8::is_ascii_digit)
+                    && check.is_ascii_alphanumeric()
+            }
+            None => false,
+        }
+    }
+
+    /// The two printed forms: eleven ASCII digits (Estonian isikukood)
+    /// or eight digits and an ASCII alphanumeric check character
+    /// (Finnish SATU/PEUIN).
+    fn from_code(code: &str) -> Option<Self> {
+        (Self::is_isikukood(code) || Self::is_peuin(code)).then(|| Self(code.to_owned()))
+    }
+
+    /// The code as the subject writes it.
+    fn into_string(self) -> String {
+        self.0
+    }
+}
+
 /// A parsed and verified CA certificate object on the token, with the
 /// digests of its DER that its NSS trust record carries.
 #[derive(Debug, Clone)]
@@ -288,8 +374,12 @@ pub struct CaObject {
     der_md5: Md5,
 }
 
-fn extract_common_name(name: &Name<'_>) -> Option<String> {
-    const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+/// `commonName` OID (X.520, 2.5.4.3).
+const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+/// `serialNumber` OID (X.520, 2.5.4.5).
+const OID_SERIAL_NUMBER: &[u8] = &[0x55, 0x04, 0x05];
+
+fn extract_dn_attribute(name: &Name<'_>, wanted_oid: &[u8]) -> Option<String> {
     use spki::der::asn1::AnyRef;
     use spki::der::{Decode as _, Reader as _, SliceReader, Tag, Tagged as _};
 
@@ -312,7 +402,7 @@ fn extract_common_name(name: &Name<'_>) -> Option<String> {
             let mut fields = SliceReader::new(atv.value()).ok()?;
             let oid = AnyRef::from_der(fields.tlv_bytes().ok()?).ok()?;
             let val = AnyRef::from_der(fields.tlv_bytes().ok()?).ok()?;
-            if oid.tag() == Tag::ObjectIdentifier && oid.value() == OID_COMMON_NAME {
+            if oid.tag() == Tag::ObjectIdentifier && oid.value() == wanted_oid {
                 match val.tag() {
                     Tag::Utf8String => {
                         return core::str::from_utf8(val.value()).ok().map(String::from);
@@ -330,6 +420,10 @@ fn extract_common_name(name: &Name<'_>) -> Option<String> {
         }
     }
     None
+}
+
+fn extract_common_name(name: &Name<'_>) -> Option<String> {
+    extract_dn_attribute(name, OID_COMMON_NAME)
 }
 
 impl CaObject {
@@ -602,6 +696,96 @@ pub enum KeyGate {
     Device,
 }
 
+/// Card-published ISO/IEC 7816-15 directory parameters for an
+/// authentication credential discovered from EF.DIR -> EF.ODF ->
+/// EF.CDF + EF.PrKDF + EF.AOD.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DirectoryAuthProfile {
+    application_aid: Aid,
+    auth_key_reference: KeyReference,
+    aod_path: Pkcs15Path,
+    pin1_auth_id: ObjectIdentifier,
+    pin1: CardPinParameters,
+}
+
+impl DirectoryAuthProfile {
+    pub(crate) const fn new(
+        application_aid: Aid,
+        auth_key_reference: KeyReference,
+        aod_path: Pkcs15Path,
+        pin1_auth_id: ObjectIdentifier,
+        pin1: CardPinParameters,
+    ) -> Self {
+        Self {
+            application_aid,
+            auth_key_reference,
+            aod_path,
+            pin1_auth_id,
+            pin1,
+        }
+    }
+
+    /// Card-published application identifier selected for PIN and signing
+    /// commands.
+    pub(crate) const fn application_aid(&self) -> &Aid {
+        &self.application_aid
+    }
+
+    /// Authentication private-key reference from EF.PrKDF for MSE:Set.
+    pub(crate) const fn auth_key_reference(&self) -> KeyReference {
+        self.auth_key_reference
+    }
+
+    /// EF.AOD path from EF.ODF, re-read live before credential APDUs.
+    pub(crate) const fn aod_path(&self) -> &Pkcs15Path {
+        &self.aod_path
+    }
+
+    /// Authentication-object identifier (`authId`) linking the
+    /// authentication private key to its PIN1 record in EF.AOD.
+    pub(crate) const fn pin1_auth_id(&self) -> &ObjectIdentifier {
+        &self.pin1_auth_id
+    }
+
+    /// Exact EF.AOD PIN1 parameters (`pwdReference`, length range,
+    /// `storedLength`, `padChar`) discovered from the card.
+    pub(crate) const fn pin1(&self) -> CardPinParameters {
+        self.pin1
+    }
+}
+
+/// How a local card session selects its application, resolves PIN1
+/// parameters, and addresses its authentication private key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CardSessionProfile {
+    /// FINEID citizen or organizational card: standard PKCS#15 AID,
+    /// counter-safe scheme probe, and FINEID key reference.
+    Fineid,
+    /// ISO/IEC 7816-15 directory-discovered card (such as Estonian eID):
+    /// card-published AID, EF.AOD path and PIN1 parameters re-confirmed
+    /// live before every credential APDU, and EF.PrKDF key reference.
+    Directory(DirectoryAuthProfile),
+}
+
+impl CardSessionProfile {
+    /// Fixed credential numbering when directory discovery identified one.
+    pub(crate) const fn pin_scheme(&self) -> Option<PinReferenceScheme> {
+        match self {
+            Self::Fineid => None,
+            Self::Directory(profile) => Some(profile.pin1().scheme()),
+        }
+    }
+
+    /// Card-published PIN1 digit-length bounds when directory discovery
+    /// read EF.AOD.
+    pub(crate) const fn pin1_length_range(&self) -> Option<PasswordLengthRange> {
+        match self {
+            Self::Fineid => None,
+            Self::Directory(profile) => Some(profile.pin1().lengths()),
+        }
+    }
+}
+
 /// The token objects, parsed from the card's authentication
 /// certificate and cached per slot while the same card stays present.
 #[derive(Debug, Clone)]
@@ -610,16 +794,19 @@ pub struct TokenObjects {
     auth_cert: OwnedCert,
     /// [`CKA_ID`]: SHA-1 of the SPKI DER, shared by cert and key.
     auth_cert_id: Sha1,
-    /// Human-readable label for [`CKA_LABEL`] (common name, else [`DEFAULT_LABEL`]).
+    /// Human-readable label for [`CKA_LABEL`]: the holder's personal
+    /// code from the common name, else the common name, else
+    /// [`DEFAULT_LABEL`].
     auth_cert_label: String,
     /// Pre-encoded serial number DER INTEGER for the authentication certificate.
     auth_cert_serial_der: Vec<u8>,
-    /// Chip serial from PKCS#15 EF.TokenInfo: the plastic-printed
-    /// card identifier when [`derive_printed_serial`] recognises
-    /// the chip generation (the form a citizen can check against
-    /// the card body), else the full rendered serial via
-    /// [`render_token_serial`]; empty when the card reports none.
-    /// Reported in `CK_TOKEN_INFO.serialNumber`.
+    /// The identifier printed on the card body, reported in
+    /// `CK_TOKEN_INFO.serialNumber`: the Estonian document number
+    /// from EF.5007 / EF.D003, or the plastic-printed serial
+    /// [`derive_printed_serial`] extracts from EF.TokenInfo (the
+    /// form a citizen can check against the card body), falling back
+    /// to the full rendered serial [`render_token_serial`] returns;
+    /// empty when the card reports none.
     token_serial: String,
     /// Key-type specific material extracted and validated from the SPKI.
     key_material: TokenKeyMaterial,
@@ -627,6 +814,8 @@ pub struct TokenObjects {
     ca_store: RefinedTrustStore,
     /// What authenticates the holder before the key signs.
     key_gate: KeyGate,
+    /// Card session profile (FINEID or ISO/IEC 7816-15 directory-discovered).
+    session_profile: CardSessionProfile,
     /// Which raised token these objects belong to; its handles are
     /// offset by this many [`TOKEN_HANDLE_SPACE`]s.
     generation: CkObjectHandle,
@@ -742,8 +931,20 @@ impl TokenObjects {
         let view = auth_cert.view();
         let key_material = TokenKeyMaterial::extract(&view.spki)?;
         let auth_cert_id = Sha1::of(view.spki.as_der());
-        let auth_cert_label =
-            extract_common_name(&view.subject).unwrap_or_else(|| DEFAULT_LABEL.to_owned());
+        let serial_number = extract_dn_attribute(&view.subject, OID_SERIAL_NUMBER);
+        let common_name = extract_common_name(&view.subject);
+        let personal_code = serial_number
+            .as_deref()
+            .and_then(PersonalCode::from_serial_number)
+            .or_else(|| {
+                common_name
+                    .as_deref()
+                    .and_then(PersonalCode::from_subject_common_name)
+            });
+        let auth_cert_label = personal_code.map_or_else(
+            || common_name.unwrap_or_else(|| DEFAULT_LABEL.to_owned()),
+            PersonalCode::into_string,
+        );
         let auth_cert_serial_der = der_integer(view.serial_der.as_bytes());
         let ca_store = RefinedTrustStore::default();
         Ok(Self {
@@ -755,6 +956,7 @@ impl TokenObjects {
             key_material,
             ca_store,
             key_gate,
+            session_profile: CardSessionProfile::Fineid,
             generation: 0,
         })
     }
@@ -794,6 +996,32 @@ impl TokenObjects {
     #[must_use]
     pub(crate) const fn key_gate(&self) -> KeyGate {
         self.key_gate
+    }
+
+    /// How this token drives card sessions (FINEID or directory-discovered).
+    #[must_use]
+    pub(crate) const fn session_profile(&self) -> &CardSessionProfile {
+        &self.session_profile
+    }
+
+    /// The credential numbering fixed by directory discovery, when present.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[must_use]
+    pub(crate) const fn pin_scheme(&self) -> Option<PinReferenceScheme> {
+        self.session_profile.pin_scheme()
+    }
+
+    /// Card-published PIN1 digit-length bounds, when directory discovery
+    /// read them from EF.AOD.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[must_use]
+    pub(crate) const fn pin1_length_range(&self) -> Option<PasswordLengthRange> {
+        self.session_profile.pin1_length_range()
+    }
+
+    /// Attach the card-published ISO/IEC 7816-15 directory profile.
+    pub(crate) fn set_directory_profile(&mut self, profile: DirectoryAuthProfile) {
+        self.session_profile = CardSessionProfile::Directory(profile);
     }
 
     /// The rendered chip serial from EF.TokenInfo; empty when the
@@ -963,8 +1191,10 @@ impl TokenObjects {
         match attr {
             CKA_CLASS => Some(ulong_attr(CKO_PUBLIC_KEY)),
             CKA_KEY_TYPE => Some(ulong_attr(self.key_material.key_type())),
-            CKA_TOKEN | CKA_VERIFY => Some(bool_attr(CK_TRUE)),
-            CKA_PRIVATE | CKA_ENCRYPT | CKA_WRAP | CKA_DERIVE => Some(bool_attr(CK_FALSE)),
+            CKA_TOKEN | CKA_VERIFY | CKA_LOCAL => Some(bool_attr(CK_TRUE)),
+            CKA_PRIVATE | CKA_ENCRYPT | CKA_WRAP | CKA_DERIVE | CKA_VERIFY_RECOVER => {
+                Some(bool_attr(CK_FALSE))
+            }
             CKA_LABEL => Some(AttrValue::Borrowed(self.auth_cert_label.as_bytes())),
             CKA_ID => Some(AttrValue::Borrowed(self.auth_cert_id.as_bytes())),
             CKA_SUBJECT => {
@@ -1016,10 +1246,14 @@ impl TokenObjects {
                 KeyGate::Login => CK_TRUE,
                 KeyGate::Device => CK_FALSE,
             })),
-            CKA_TOKEN | CKA_SIGN | CKA_SENSITIVE | CKA_NEVER_EXTRACTABLE | CKA_ALWAYS_SENSITIVE => {
-                Some(bool_attr(CK_TRUE))
-            }
+            CKA_TOKEN
+            | CKA_SIGN
+            | CKA_SENSITIVE
+            | CKA_NEVER_EXTRACTABLE
+            | CKA_ALWAYS_SENSITIVE
+            | CKA_LOCAL => Some(bool_attr(CK_TRUE)),
             CKA_ALWAYS_AUTHENTICATE
+            | CKA_DECRYPT
             | CKA_EXTRACTABLE
             | CKA_SIGN_RECOVER
             | CKA_UNWRAP
@@ -1427,12 +1661,134 @@ fn persist_ca_cert(cert: &OwnedCert) {
     }
 }
 
+/// Bound on DFS exploration states when building a CA chain from
+/// cached and on-card candidates, preventing exponential blowup on
+/// adversarial cross-signed graphs.
+const MAX_CA_CHAIN_SEARCH_STEPS: usize = 64;
+
+/// Check whether `candidate` is a verified CA issuer of `child`:
+///
+/// 1. `child.issuer` semantically matches `candidate.subject` (RFC 5280 §7.1);
+/// 2. `candidate` asserts `BasicConstraints` `cA:TRUE` (RFC 5280 §4.2.1.9);
+/// 3. when both `child`'s `AuthorityKeyIdentifier.keyIdentifier` and
+///    `candidate`'s `SubjectKeyIdentifier` are present, they match
+///    (RFC 5280 §4.2.1.1 / §4.2.1.2);
+/// 4. `child`'s signature verifies under `candidate`'s public key.
+fn is_verified_issuer(child: Certificate<'_>, candidate: Certificate<'_>) -> bool {
+    if !child.issuer.semantically_eq(candidate.subject) {
+        return false;
+    }
+    if !candidate
+        .extensions
+        .is_some_and(|exts| refineid_cms::x509::extract_basic_constraints(exts).ca)
+    {
+        return false;
+    }
+    if let (Some(aki), Some(ski)) = (
+        child.authority_key_identifier_key_id(),
+        candidate.subject_key_identifier(),
+    ) && aki != ski
+    {
+        return false;
+    }
+    child.verify_signed_by(candidate).is_ok()
+}
+
+/// Check whether `cert` is a self-signed CA certificate.
+fn is_self_signed_ca(cert: Certificate<'_>) -> bool {
+    is_verified_issuer(cert, cert)
+}
+
+/// Select the CA certificates that cryptographically link `leaf` toward a
+/// root, in chain order.
+///
+/// Links are established by semantic DN match (RFC 5280 §7.1),
+/// `BasicConstraints cA:TRUE`, matching `AKI.keyIdentifier` / `SKI` when
+/// both are present, and cryptographic signature verification. When
+/// multiple cross-signed paths exist, a path terminating in a self-signed
+/// root is preferred over an incomplete path, breaking ties by longest
+/// chain and then earlier candidate order. Cached CAs belong to the user
+/// profile rather than to one card, so a card never receives certificates
+/// from another card's chain or from a superseded CA key with the same DN.
+fn ca_chain_for_leaf(leaf: &OwnedCert, candidates: &[OwnedCert]) -> Vec<OwnedCert> {
+    struct SearchState {
+        best_indices: Vec<usize>,
+        best_reaches_root: bool,
+        steps: usize,
+    }
+
+    fn dfs(
+        leaf_der: &[u8],
+        current: Certificate<'_>,
+        candidates: &[OwnedCert],
+        path: &mut Vec<usize>,
+        state: &mut SearchState,
+    ) {
+        if state.steps >= MAX_CA_CHAIN_SEARCH_STEPS {
+            return;
+        }
+        state.steps = state.steps.saturating_add(1);
+
+        let reached_root = !path.is_empty() && is_self_signed_ca(current);
+        let better = if reached_root != state.best_reaches_root {
+            reached_root
+        } else {
+            path.len() > state.best_indices.len()
+        };
+        if better {
+            state.best_indices.clone_from(path);
+            state.best_reaches_root = reached_root;
+        }
+        if reached_root || path.len() >= MAX_CA_CERTS {
+            return;
+        }
+
+        for (index, candidate) in candidates.iter().enumerate() {
+            if candidate.as_der() == leaf_der
+                || path.iter().any(|&chosen| {
+                    chosen == index
+                        || candidates
+                            .get(chosen)
+                            .is_some_and(|cert| cert.as_der() == candidate.as_der())
+                })
+            {
+                continue;
+            }
+            let cand_view = candidate.view();
+            if is_verified_issuer(current, cand_view) {
+                path.push(index);
+                dfs(leaf_der, cand_view, candidates, path, state);
+                path.pop();
+            }
+        }
+    }
+
+    let mut path = Vec::new();
+    let mut state = SearchState {
+        best_indices: Vec::new(),
+        best_reaches_root: false,
+        steps: 0,
+    };
+    dfs(
+        leaf.as_der(),
+        leaf.view(),
+        candidates,
+        &mut path,
+        &mut state,
+    );
+    state
+        .best_indices
+        .into_iter()
+        .filter_map(|index| candidates.get(index).cloned())
+        .collect()
+}
+
 /// Attempt to read and parse an optional CA certificate from a card slot.
 ///
 /// Returns `Some(OwnedCert)` when the slot is populated on the card profile
 /// and contains a valid DER X.509 certificate; returns `None` when the slot
 /// is absent on older card generations or unreadable.
-fn read_optional_ca_cert(card: &mut PcscCard, slot: CertSlot) -> Option<OwnedCert> {
+fn read_optional_ca_cert<T: CardTransport>(card: &mut T, slot: CertSlot) -> Option<OwnedCert> {
     let raw = match card.read_certificate(slot) {
         Ok(raw) => raw,
         Err(_read_err) => return None,
@@ -1440,16 +1796,33 @@ fn read_optional_ca_cert(card: &mut PcscCard, slot: CertSlot) -> Option<OwnedCer
     OwnedCert::from_der(raw.as_bytes()).ok()
 }
 
-/// Build the token objects for `reader_name`: open the card once,
-/// read EF.TokenInfo (chip serial, card label) and the
-/// authentication certificate via the PKCS#15 chain, drop the
-/// card, and parse.
+/// Extract the plastic-printed or rendered chip serial from a parsed
+/// EF.TokenInfo, if present.
+fn token_info_serial(info: Option<TokenInfo>) -> Option<String> {
+    info.as_ref()
+        .and_then(TokenInfo::serial_number_hex)
+        .cloned()
+        .map(render_token_serial)
+        .map(|full| {
+            derive_printed_serial(&full).map_or_else(
+                || full.as_str().to_owned(),
+                |printed| printed.as_str().to_owned(),
+            )
+        })
+}
+
+/// Build the token objects for `reader`: open the card once, resolve
+/// either the FINEID authentication certificate or the ISO/IEC 7816-15
+/// directory-discovered Estonian eID authentication profile, read the
+/// serial / document number and chain CAs, drop the card, and parse.
 ///
-/// A missing or unreadable EF.TokenInfo is tolerated (empty
-/// serial / label); the certificate read is mandatory.
+/// A missing or unreadable EF.TokenInfo or document number is tolerated;
+/// the authentication certificate and (for directory-discovered cards)
+/// its EF.DIR / EF.ODF / EF.CDF / EF.PrKDF / EF.AOD chain are mandatory.
 ///
 /// # Errors
-/// [`CKR_DEVICE_ERROR`] if the reader cannot be opened or the
+/// [`CKR_DEVICE_ERROR`] if the reader cannot be opened, directory
+/// discovery fails or omits required EF.AOD parameters, or the
 /// certificate cannot be read or parsed.
 #[expect(
     clippy::redundant_pub_crate,
@@ -1460,61 +1833,188 @@ pub(super) fn build_token_objects(reader: &ReaderId) -> Result<TokenObjects, CkR
     let mut card = backend
         .open_session(reader, ReaderAccessCap::Read)
         .map_err(|_open_err| CKR_DEVICE_ERROR)?;
-    let token_info = card.read_token_info().ok();
-    let serial = token_info
-        .as_ref()
-        .and_then(|info| info.serial_number_hex())
-        .cloned()
-        .map(render_token_serial)
-        .map(|full| {
-            derive_printed_serial(&full).map_or_else(
-                || full.as_str().to_owned(),
-                |printed| printed.as_str().to_owned(),
-            )
-        });
-    let cert = card
-        .read_certificate(CertSlot::Authentication)
-        .or_else(|_| card.read_certificate(CertSlot::AuthenticationAlt))
-        .map_err(|_read_err| CKR_DEVICE_ERROR)?;
+    let persisted_cas = load_persisted_ca_certs();
+    let objects = build_token_objects_from_card(&mut card, persisted_cas, persist_ca_cert)?;
+    drop(card);
+    Ok(objects)
+}
 
-    let mut cas = load_persisted_ca_certs();
-    let mut objects = TokenObjects::from_cert_der(cert.as_bytes().to_vec(), KeyGate::Login)?;
-    if let Some(serial) = serial {
+/// Transport-generic core of [`build_token_objects`], testable without
+/// PC/SC hardware.
+fn build_token_objects_from_card<T, F>(
+    card: &mut T,
+    cas: Vec<OwnedCert>,
+    mut persist_ca: F,
+) -> Result<TokenObjects, CkRv>
+where
+    T: CardTransport,
+    F: FnMut(&OwnedCert),
+{
+    let (cert_der, directory_profile, token_serial) =
+        match card.read_certificate(CertSlot::Authentication) {
+            Ok(cert) => {
+                let serial = token_info_serial(card.read_token_info().ok());
+                (cert.as_bytes().to_vec(), None, serial)
+            }
+            Err(
+                Pkcs15Error::Transport(_)
+                | Pkcs15Error::Outcome(_)
+                | Pkcs15Error::Status(
+                    StatusWord::SecurityNotSatisfied | StatusWord::SmDataObjectsIncorrect,
+                ),
+            ) => return Err(CKR_DEVICE_ERROR),
+            Err(_) => {
+                let label = ApplicationLabel::try_from(ESTONIAN_EID_APPLICATION_LABEL)
+                    .map_err(|_empty| CKR_DEVICE_ERROR)?;
+                match card.discover_application_by_label(&label) {
+                    Ok(aid) => {
+                        let discovered = card
+                            .discover_authentication_profile(&aid)
+                            .map_err(|_disc_err| CKR_DEVICE_ERROR)?;
+                        let pin1 = CardPinParameters::from_aod(
+                            PinReferenceScheme::Estonian,
+                            discovered.pin1(),
+                        )
+                        .map_err(|_param_err| CKR_DEVICE_ERROR)?;
+                        if pin1.lengths().max() < crate::state::PIN1_MIN_DIGITS
+                            || pin1.lengths().min() > crate::state::PIN1_MAX_DIGITS
+                        {
+                            return Err(CKR_DEVICE_ERROR);
+                        }
+                        let cert = card
+                            .read_certificate_at(discovered.auth_cert_path())
+                            .map_err(|_cert_err| CKR_DEVICE_ERROR)?;
+                        let document_number = card.read_document_number().ok();
+                        let serial = if let Some(number) = document_number {
+                            Some(number.as_str().to_owned())
+                        } else {
+                            token_info_serial(
+                                card.read_token_info_in_application(discovered.application_aid())
+                                    .ok(),
+                            )
+                        };
+                        let profile = DirectoryAuthProfile::new(
+                            discovered.application_aid().clone(),
+                            discovered.auth_key_reference(),
+                            discovered.aod_path().clone(),
+                            discovered.pin1_auth_id().clone(),
+                            pin1,
+                        );
+                        (cert.as_bytes().to_vec(), Some(profile), serial)
+                    }
+                    Err(
+                        Pkcs15Error::Transport(_)
+                        | Pkcs15Error::Outcome(_)
+                        | Pkcs15Error::Status(
+                            StatusWord::SecurityNotSatisfied | StatusWord::SmDataObjectsIncorrect,
+                        ),
+                    ) => return Err(CKR_DEVICE_ERROR),
+                    Err(_) => {
+                        let cert = card
+                            .read_certificate(CertSlot::AuthenticationAlt)
+                            .map_err(|_read_err| CKR_DEVICE_ERROR)?;
+                        let serial = token_info_serial(card.read_token_info().ok());
+                        (cert.as_bytes().to_vec(), None, serial)
+                    }
+                }
+            }
+        };
+
+    let mut objects = TokenObjects::from_cert_der(cert_der, KeyGate::Login)?;
+    let is_directory = directory_profile.is_some();
+    if let Some(profile) = directory_profile {
+        objects.set_directory_profile(profile);
+    }
+    if let Some(serial) = token_serial {
         objects.token_serial = serial;
     }
 
-    let leaf_issuer = objects.auth_cert.view().issuer;
-    // Skip on-card CA reads when a cached CA already matches the leaf certificate's
-    // issuer DN. This rests on two assumptions:
-    // (a) Matching issuer DN identifies the necessary issuing CA chain element.
-    //     (A re-issued CA with the same DN but a different key would serve the cached
-    //     intermediate until its expiration).
-    // (b) Presence of the issuing intermediate implies the root CA is also cached,
-    //     as both slots are persisted as a pair and roots outlive intermediates.
-    let has_leaf_issuer = cas
-        .iter()
-        .any(|ca| ca.view().subject.as_der() == leaf_issuer.as_der());
-    if !has_leaf_issuer {
+    // Skip on-card CA reads only when cached CAs already form a verified
+    // chain from the leaf certificate up to a self-signed root. Checking
+    // signature + key-identifier linkage rather than issuer DN alone ensures
+    // a re-issued CA with the same DN and a new key triggers on-card CA
+    // discovery instead of serving a stale cached intermediate.
+    let cached_chain = ca_chain_for_leaf(&objects.auth_cert, &cas);
+    let has_complete_cached_chain = cached_chain
+        .last()
+        .is_some_and(|last| is_self_signed_ca(last.view()));
+    let selected_chain = if !has_complete_cached_chain && !is_directory {
         let on_card_cas: Vec<OwnedCert> = ON_CARD_CA_SLOTS
             .iter()
-            .filter_map(|slot| read_optional_ca_cert(&mut card, *slot))
+            .filter_map(|slot| read_optional_ca_cert(card, *slot))
             .filter(meets_ca_persistence_policy)
             .collect();
         for ca in &on_card_cas {
-            persist_ca_cert(ca);
-        }
-        for ca in on_card_cas {
-            if !cas.iter().any(|c| c.as_der() == ca.as_der()) {
-                cas.push(ca);
+            if !cas
+                .iter()
+                .any(|cached: &OwnedCert| cached.as_der() == ca.as_der())
+            {
+                persist_ca(ca);
             }
         }
-    }
-    drop(card);
+        // Place on-card CAs before cached CAs so on-card certificates are
+        // preferred over cached entries whenever both verify a link.
+        let mut combined = Vec::with_capacity(on_card_cas.len().saturating_add(cas.len()));
+        for ca in on_card_cas {
+            if !combined
+                .iter()
+                .any(|existing: &OwnedCert| existing.as_der() == ca.as_der())
+            {
+                combined.push(ca);
+            }
+        }
+        for ca in cas {
+            if !combined
+                .iter()
+                .any(|existing: &OwnedCert| existing.as_der() == ca.as_der())
+            {
+                combined.push(ca);
+            }
+        }
+        ca_chain_for_leaf(&objects.auth_cert, &combined)
+    } else {
+        cached_chain
+    };
 
-    for ca in cas {
+    for ca in selected_chain {
         objects.push_ca_cert(ca);
     }
     Ok(objects)
+}
+
+/// Re-read the card's live EF.AOD at `profile.aod_path()` inside the
+/// current card transaction, validate the PIN1 record identified by
+/// `profile.pin1_auth_id()`, confirm that its live parameters match the
+/// discovered `profile.pin1()`, and select `profile.application_aid()`.
+///
+/// Fails closed with [`CKR_DEVICE_ERROR`] before any credential APDU is
+/// sent if EF.AOD is unreadable, omits `padChar` when `needs-padding` is
+/// set, or disagrees with the cached discovery profile.
+fn confirm_live_directory_pin1<T: CardTransport>(
+    card: &mut T,
+    profile: &DirectoryAuthProfile,
+) -> Result<CardPinParameters, CkRv> {
+    if !profile.aod_path().is_absolute_from_mf() {
+        card.select_application(profile.application_aid())
+            .map_err(|_select_err| CKR_DEVICE_ERROR)?;
+    }
+    let aod = card
+        .read_authentication_objects_at(profile.aod_path())
+        .map_err(|_aod_err| CKR_DEVICE_ERROR)?;
+    let pin_obj = aod
+        .unique_by_auth_id(profile.pin1_auth_id())
+        .ok_or(CKR_DEVICE_ERROR)?;
+    if pin_obj.flags().unblocking_password() {
+        return Err(CKR_DEVICE_ERROR);
+    }
+    let live = CardPinParameters::from_aod(profile.pin1().scheme(), pin_obj)
+        .map_err(|_param_err| CKR_DEVICE_ERROR)?;
+    if live != profile.pin1() {
+        return Err(CKR_DEVICE_ERROR);
+    }
+    card.select_application(profile.application_aid())
+        .map_err(|_select_err| CKR_DEVICE_ERROR)?;
+    Ok(live)
 }
 
 /// Probe the live PIN1 retry state without consuming a retry.
@@ -1522,7 +2022,16 @@ pub(super) fn build_token_objects(reader: &ReaderId) -> Result<TokenObjects, CkR
     clippy::redundant_pub_crate,
     reason = "private root module helper is used by sibling api module; plain pub would violate the public-surface typing grep"
 )]
+#[cfg(test)]
 pub(super) fn card_pin1_status(kind: &SlotKind) -> Result<PinStatus, CkRv> {
+    card_pin1_status_with_profile(kind, &CardSessionProfile::Fineid)
+}
+
+/// Probe the live PIN1 retry state under `profile`.
+pub(super) fn card_pin1_status_with_profile(
+    kind: &SlotKind,
+    profile: &CardSessionProfile,
+) -> Result<PinStatus, CkRv> {
     // A remote reader reports its own PIN1 state over an authenticated
     // pairing, and this computer has no card to ask. Reaching this arm
     // requires a host-admitted pairing, not a reader name.
@@ -1533,10 +2042,19 @@ pub(super) fn card_pin1_status(kind: &SlotKind) -> Result<PinStatus, CkRv> {
     let mut card = backend
         .open_session(reader, ReaderAccessCap::Read)
         .map_err(|_open_err| CKR_DEVICE_ERROR)?;
-    card.select_pkcs15_application()
-        .map_err(|_select_err| CKR_DEVICE_ERROR)?;
-    card.pin_status(PinSlot::Pin1)
-        .map_err(|_status_err| CKR_DEVICE_ERROR)
+    match profile {
+        CardSessionProfile::Fineid => {
+            card.select_pkcs15_application()
+                .map_err(|_select_err| CKR_DEVICE_ERROR)?;
+            card.pin_status(PinSlot::Pin1)
+                .map_err(|_status_err| CKR_DEVICE_ERROR)
+        }
+        CardSessionProfile::Directory(directory) => {
+            let live = confirm_live_directory_pin1(&mut card, directory)?;
+            card.pin_status_for_parameters(&live)
+                .map_err(|_status_err| CKR_DEVICE_ERROR)
+        }
+    }
 }
 
 /// Run a signature on the card of a local reader.
@@ -1571,93 +2089,213 @@ pub(super) fn card_pin1_status(kind: &SlotKind) -> Result<PinStatus, CkRv> {
     clippy::redundant_pub_crate,
     reason = "private root module helper is used by sibling api module; plain pub would violate the public-surface typing grep"
 )]
+#[cfg(test)]
 pub(super) fn card_sign(
     kind: &SlotKind,
     pin_cache: &Arc<Mutex<PinSafetyCache>>,
     mechanism: Mechanism,
     input: &[u8],
 ) -> Result<Vec<u8>, CkRv> {
+    card_sign_with_profile(
+        kind,
+        pin_cache,
+        mechanism,
+        input,
+        &CardSessionProfile::Fineid,
+    )
+}
+
+/// Run a signature under `profile`.
+pub(super) fn card_sign_with_profile(
+    kind: &SlotKind,
+    pin_cache: &Arc<Mutex<PinSafetyCache>>,
+    mechanism: Mechanism,
+    input: &[u8],
+    profile: &CardSessionProfile,
+) -> Result<Vec<u8>, CkRv> {
     let request = CardSignInput::parse(mechanism, input)?;
     let backend = PcscBackend;
     // A remote slot has no local reader; its signatures go through
     // `remote_card_sign`.
-    let reader = kind.local_reader().ok_or(CKR_DEVICE_ERROR)?;
+    let Some(reader) = kind.local_reader() else {
+        clear_positive(pin_cache);
+        return Err(CKR_DEVICE_ERROR);
+    };
     // The lane keeps this process's other PIN-bearing operations on
     // this reader waiting until the held PIN1 is settled. The PIN is
     // already in the cache -- no prompt or non-card wait happens while
     // the card is open.
-    let lane = card_lane(reader)?;
-    let _turn = lane.lock().map_err(|_poisoned| CKR_DEVICE_ERROR)?;
-    let card = backend
-        .open_session(reader, ReaderAccessCap::PinSequence)
-        .map_err(|_open_err| CKR_DEVICE_ERROR)?;
-    card.pin_sequence(|mut card| -> Result<Vec<u8>, CkRv> {
-        card.select_pkcs15_application()
-            .map_err(|_select_err| CKR_DEVICE_ERROR)?;
-        let serial = match live_token_serial(&mut card) {
-            Ok(serial) => serial,
-            Err(error) => {
-                clear_positive(pin_cache);
-                return Err(error);
-            }
-        };
-        let pin1_status = match card.pin_status(PinSlot::Pin1) {
-            Ok(status) => status,
-            Err(_status_err) => {
+    let lane = card_lane(reader).inspect_err(|_lane_err| clear_positive(pin_cache))?;
+    let _turn = lane
+        .lock()
+        .inspect_err(|_poisoned| clear_positive(pin_cache))
+        .map_err(|_poisoned| CKR_DEVICE_ERROR)?;
+    let Ok(card) = backend.open_session(reader, ReaderAccessCap::PinSequence) else {
+        clear_positive(pin_cache);
+        return Err(CKR_DEVICE_ERROR);
+    };
+    card.pin_sequence(|mut card| {
+        run_card_sign_with_profile(
+            &mut card,
+            || {
+                backend
+                    .card_events(reader)
+                    .map_err(|_status_err| CKR_DEVICE_ERROR)
+            },
+            pin_cache,
+            profile,
+            request,
+        )
+    })
+    .inspect_err(|_transaction_err| clear_positive(pin_cache))
+    .map_err(|_transaction_err| CKR_DEVICE_ERROR)?
+}
+
+#[cfg(test)]
+fn run_card_sign<T, F>(
+    card: &mut T,
+    read_card_events: F,
+    pin_cache: &Arc<Mutex<PinSafetyCache>>,
+    request: CardSignInput,
+) -> Result<Vec<u8>, CkRv>
+where
+    T: CardTransport,
+    T::Error: refineid_apdu::TransportErrorExt,
+    F: FnOnce() -> Result<u32, CkRv>,
+{
+    run_card_sign_with_profile(
+        card,
+        read_card_events,
+        pin_cache,
+        &CardSessionProfile::Fineid,
+        request,
+    )
+}
+
+fn run_card_sign_with_profile<T, F>(
+    card: &mut T,
+    read_card_events: F,
+    pin_cache: &Arc<Mutex<PinSafetyCache>>,
+    profile: &CardSessionProfile,
+    request: CardSignInput,
+) -> Result<Vec<u8>, CkRv>
+where
+    T: CardTransport,
+    T::Error: refineid_apdu::TransportErrorExt,
+    F: FnOnce() -> Result<u32, CkRv>,
+{
+    let (live_directory, resolved_scheme, pin1_status) = match profile {
+        CardSessionProfile::Fineid => {
+            if card.select_pkcs15_application().is_err() {
                 clear_positive(pin_cache);
                 return Err(CKR_DEVICE_ERROR);
             }
-        };
-        if let Err(error) = pin1_verify_guard(pin1_status) {
+            let (scheme, status) = match card.pin1_status_and_scheme() {
+                Ok(resolved) => resolved,
+                Err(_status_err) => {
+                    clear_positive(pin_cache);
+                    return Err(CKR_DEVICE_ERROR);
+                }
+            };
+            (None, scheme, status)
+        }
+        CardSessionProfile::Directory(directory) => {
+            let live = match confirm_live_directory_pin1(card, directory) {
+                Ok(live) => live,
+                Err(error) => {
+                    clear_positive(pin_cache);
+                    return Err(error);
+                }
+            };
+            let status = match card.pin_status_for_parameters(&live) {
+                Ok(status) => status,
+                Err(_status_err) => {
+                    clear_positive(pin_cache);
+                    return Err(CKR_DEVICE_ERROR);
+                }
+            };
+            (Some((directory, live)), live.scheme(), status)
+        }
+    };
+    if !pin1_status_permits_reusable_cache(pin1_status, resolved_scheme) {
+        clear_positive(pin_cache);
+    }
+    if let Err(error) = pin1_verify_guard(pin1_status, resolved_scheme) {
+        clear_positive(pin_cache);
+        return Err(error);
+    }
+    let serial = match live_token_serial_in_application(
+        card,
+        live_directory.map(|(dir, _)| dir.application_aid()),
+        resolved_scheme,
+    ) {
+        Ok(serial) => serial,
+        Err(error) => {
             clear_positive(pin_cache);
             return Err(error);
         }
-        // The count is read while the transaction holds the card: a
-        // card that leaves now ends this handle, so an unmoved count
-        // proves no card left the reader since the card accepted the
-        // held value.
-        let Ok(card_events) = backend.card_events(reader) else {
-            clear_positive(pin_cache);
-            return Err(CKR_DEVICE_ERROR);
-        };
-        // A blocked PIN 1 is the card's to answer, but a held value is
-        // never handed out for one; the lock is reported as the reason.
-        let no_pin_to_present = match pin1_status {
-            PinStatus::Locked => CKR_PIN_LOCKED,
-            PinStatus::Verified
-            | PinStatus::Remaining(_)
-            | PinStatus::NoInfo
-            | PinStatus::Other(_) => CKR_USER_NOT_LOGGED_IN,
-        };
-        let checkout = pin_cache
+    };
+    // The count is read while the transaction holds the card: a
+    // card that leaves now ends this handle, so an unmoved count
+    // proves no card left the reader since the card accepted the
+    // held value.
+    let Ok(card_events) = read_card_events() else {
+        clear_positive(pin_cache);
+        return Err(CKR_DEVICE_ERROR);
+    };
+    // A blocked PIN 1 is the card's to answer, but a held value is
+    // never handed out for one; the lock is reported as the reason.
+    let no_pin_to_present = match pin1_status {
+        PinStatus::Locked => CKR_PIN_LOCKED,
+        PinStatus::Verified | PinStatus::Remaining(_) | PinStatus::NoInfo | PinStatus::Other(_) => {
+            CKR_USER_NOT_LOGGED_IN
+        }
+    };
+    let checkout = {
+        let mut cache = pin_cache.lock().map_err(|_poisoned| CKR_DEVICE_ERROR)?;
+        match live_directory {
+            Some((_, live)) => {
+                cache.checkout_pin1_with_parameters(&serial, card_events, live, pin1_status)
+            }
+            None => cache.checkout_pin1(&serial, card_events, resolved_scheme, pin1_status),
+        }
+    }
+    .ok_or(no_pin_to_present)?;
+    let secret =
+        refineid_auth::UnvalidatedSecret::from_owned_bytes(checkout.pin().as_bytes().to_vec());
+    let Ok(pin1) = refineid_auth::Pin1::reconstruct(secret) else {
+        return Err(CKR_DEVICE_ERROR);
+    };
+    let answer = match live_directory {
+        Some((_, live)) => card.verify_pin1_with_parameters(&live, pin1),
+        None => card.verify_pin1_with_scheme(resolved_scheme, pin1),
+    };
+    let accepted = checkout.settle_verify(
+        &mut pin_cache
             .lock()
-            .map_err(|_poisoned| CKR_DEVICE_ERROR)?
-            .checkout_pin1(&serial, card_events, pin1_status)
-            .ok_or(no_pin_to_present)?;
-        let secret =
-            refineid_auth::UnvalidatedSecret::from_owned_bytes(checkout.pin().as_bytes().to_vec());
-        let Ok(pin1) = refineid_auth::Pin1::reconstruct(secret) else {
-            return Err(CKR_DEVICE_ERROR);
-        };
-        let answer = card.verify_pin1(pin1);
-        let accepted = checkout.settle_verify(
-            &mut *pin_cache.lock().map_err(|_poisoned| CKR_DEVICE_ERROR)?,
-            &answer,
-        );
-        let accepted = match (answer, accepted) {
-            (Ok(VerifyOutcome::Ok), Some(accepted)) => accepted,
-            (Ok(VerifyOutcome::WrongPin { .. }), _) => return Err(CKR_PIN_INCORRECT),
-            (Ok(VerifyOutcome::Locked), _) => return Err(CKR_PIN_LOCKED),
-            _ => return Err(CKR_DEVICE_ERROR),
-        };
-        let signed = sign_with_card(&mut card, request);
-        accepted.settle_operation(
-            &mut *pin_cache.lock().map_err(|_poisoned| CKR_DEVICE_ERROR)?,
-            signed.as_ref().err(),
-        );
-        signed.map_err(|_card_err| CKR_DEVICE_ERROR)
-    })
-    .map_err(|_transaction_err| CKR_DEVICE_ERROR)?
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        &answer,
+    );
+    let accepted = match (answer, accepted) {
+        (Ok(VerifyOutcome::Ok), Some(accepted)) => accepted,
+        (Ok(VerifyOutcome::WrongPin { .. }), _) => return Err(CKR_PIN_INCORRECT),
+        (Ok(VerifyOutcome::Locked), _) => return Err(CKR_PIN_LOCKED),
+        (Err(AuthError::RetryFloor(refusal)), _) => return Err(retry_floor_rv(refusal)),
+        _ => return Err(CKR_DEVICE_ERROR),
+    };
+    let signed = sign_with_card(
+        card,
+        refineid_sign::SignScheme::from(resolved_scheme),
+        live_directory.map(|(dir, _)| dir.auth_key_reference()),
+        request,
+    );
+    accepted.settle_operation(
+        &mut pin_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        signed.as_ref().err(),
+    );
+    signed.map_err(|_card_err| CKR_DEVICE_ERROR)
 }
 
 /// The card lane of each local reader this process has signed or
@@ -1813,20 +2451,23 @@ pub(super) fn remote_token_objects(
     let mut objects = TokenObjects::from_cert_der(certificate.as_der().to_vec(), KeyGate::Device)?;
     objects.remote_key()?;
     objects.set_token_serial(pair_id.token_serial());
-    for ca in load_persisted_ca_certs() {
+    let cas = load_persisted_ca_certs();
+    for ca in ca_chain_for_leaf(&objects.auth_cert, &cas) {
         objects.push_ca_cert(ca);
     }
     Ok(objects)
 }
 
-/// Verify a `C_Login` PIN on the live card and keep it only once the
-/// card accepts it: held when the retry counter read before the VERIFY
-/// was pristine ([`PinSafetyCache::store_pin1`]), otherwise staged for
-/// the one operation that follows ([`PinSafetyCache::stage_pin1_once`]).
-/// Either way it is bound to the card's token serial and the reader's
-/// card insertion and removal count, read in the same card session
-/// before the VERIFY; a login whose reader reports no count is refused
-/// before the VERIFY, since nothing would bound the value's stay.
+/// Verify a `C_Login` PIN on the live card and hold it once the card
+/// accepts it ([`PinSafetyCache::store_pin1`]): an accepted VERIFY
+/// restores PIN1's retry counter to its five-try limit (FINEID S1 v4.2
+/// section 3.5), while the retry floor refuses one try left or
+/// an unreadable counter before any VERIFY is sent.
+///
+/// The held value is bound to the card's token serial and the reader's
+/// card insertion and removal count, both read in the same card session
+/// before the VERIFY; a failed pre-VERIFY read destroys any held PIN1
+/// and refuses the login before any credential command is sent.
 ///
 /// The VERIFY runs inside one PC/SC transaction that ends with a card
 /// reset ([`PcscCard::pin_sequence`]): the login proves the PIN to this
@@ -1836,10 +2477,21 @@ pub(super) fn remote_token_objects(
     clippy::redundant_pub_crate,
     reason = "private root module helper is used by sibling api module; plain pub would violate the public-surface typing grep"
 )]
+#[cfg(test)]
 pub(super) fn card_login(
     kind: &SlotKind,
     pin_cache: &Arc<Mutex<PinSafetyCache>>,
     pin1: PinBytes,
+) -> Result<(), CkRv> {
+    card_login_with_profile(kind, pin_cache, pin1, &CardSessionProfile::Fineid)
+}
+
+/// Log in under `profile`.
+pub(super) fn card_login_with_profile(
+    kind: &SlotKind,
+    pin_cache: &Arc<Mutex<PinSafetyCache>>,
+    pin1: PinBytes,
+    profile: &CardSessionProfile,
 ) -> Result<(), CkRv> {
     // Protected authentication path: the paired device verifies PIN1 in
     // its own protected storage, so there is no secret for this
@@ -1849,92 +2501,261 @@ pub(super) fn card_login(
         return Ok(());
     }
     let backend = PcscBackend;
-    let reader = kind.local_reader().ok_or(CKR_DEVICE_ERROR)?;
+    let Some(reader) = kind.local_reader() else {
+        clear_positive(pin_cache);
+        return Err(CKR_DEVICE_ERROR);
+    };
     // The reader to open is this one; a remote slot has no local
     // reader and never reaches here. The lane keeps this process's
     // other PIN-bearing operations on this reader waiting until the
     // VERIFY is settled; the PIN arrived with the call, so nothing
     // non-card happens while the card is open.
-    let lane = card_lane(reader)?;
-    let _turn = lane.lock().map_err(|_poisoned| CKR_DEVICE_ERROR)?;
-    let card = backend
-        .open_session(reader, ReaderAccessCap::PinSequence)
-        .map_err(|_open_err| CKR_DEVICE_ERROR)?;
-    card.pin_sequence(|mut card| -> Result<(), CkRv> {
-        card.select_pkcs15_application()
-            .map_err(|_select_err| CKR_DEVICE_ERROR)?;
-        let serial = match live_token_serial(&mut card) {
-            Ok(serial) => serial,
-            Err(error) => {
-                clear_positive(pin_cache);
-                return Err(error);
-            }
-        };
-        let pin1_status = match card.pin_status(PinSlot::Pin1) {
-            Ok(status) => status,
-            Err(_status_err) => {
-                clear_positive(pin_cache);
-                return Err(CKR_DEVICE_ERROR);
-            }
-        };
-        if let Err(error) = pin1_verify_guard(pin1_status) {
-            clear_positive(pin_cache);
-            return Err(error);
-        }
-        let card_events = backend
-            .card_events(reader)
-            .map_err(|_status_err| CKR_DEVICE_ERROR)?;
-        // The cache mutex is bookkeeping and is never held across a card
-        // exchange: rejection memory is consulted and released before
-        // the VERIFY, and the answer is settled under a second lock. The
-        // reader's lane, held above, serialises PIN-bearing operations.
-        let rejected = pin_cache
-            .lock()
-            .map_err(|_poisoned| CKR_DEVICE_ERROR)?
-            .is_rejected(&serial, &pin1);
-        if rejected {
-            return Err(CKR_PIN_INCORRECT);
-        }
-        let secret = refineid_auth::UnvalidatedSecret::from_owned_bytes(pin1.as_bytes().to_vec());
-        let Ok(pin1_val) = refineid_auth::Pin1::reconstruct(secret) else {
-            return Err(CKR_PIN_INCORRECT);
-        };
-        let outcome = card
-            .verify_pin1(pin1_val)
-            .map_err(|_verify_err| CKR_DEVICE_ERROR)?;
-        let mut cache = pin_cache.lock().map_err(|_poisoned| CKR_DEVICE_ERROR)?;
-        settle_login(&mut cache, serial, card_events, pin1, pin1_status, outcome)
+    let lane = card_lane(reader).inspect_err(|_lane_err| clear_positive(pin_cache))?;
+    let _turn = lane
+        .lock()
+        .inspect_err(|_poisoned| clear_positive(pin_cache))
+        .map_err(|_poisoned| CKR_DEVICE_ERROR)?;
+    let Ok(card) = backend.open_session(reader, ReaderAccessCap::PinSequence) else {
+        clear_positive(pin_cache);
+        return Err(CKR_DEVICE_ERROR);
+    };
+    card.pin_sequence(|mut card| {
+        run_card_login_with_profile(
+            &mut card,
+            || {
+                backend
+                    .card_events(reader)
+                    .map_err(|_status_err| CKR_DEVICE_ERROR)
+            },
+            pin_cache,
+            pin1,
+            profile,
+        )
     })
+    .inspect_err(|_transaction_err| clear_positive(pin_cache))
     .map_err(|_transaction_err| CKR_DEVICE_ERROR)?
 }
 
+/// Run the card-session steps of [`card_login`] against `card` and
+/// `read_card_events`, destroying any held PIN1 when a pre-VERIFY read,
+/// the retry floor, or the VERIFY itself fails.
+#[cfg(test)]
+fn run_card_login<T, F>(
+    card: &mut T,
+    read_card_events: F,
+    pin_cache: &Arc<Mutex<PinSafetyCache>>,
+    pin1: PinBytes,
+) -> Result<(), CkRv>
+where
+    T: CardTransport,
+    F: FnOnce() -> Result<u32, CkRv>,
+{
+    run_card_login_with_profile(
+        card,
+        read_card_events,
+        pin_cache,
+        pin1,
+        &CardSessionProfile::Fineid,
+    )
+}
+
+fn run_card_login_with_profile<T, F>(
+    card: &mut T,
+    read_card_events: F,
+    pin_cache: &Arc<Mutex<PinSafetyCache>>,
+    pin1: PinBytes,
+    profile: &CardSessionProfile,
+) -> Result<(), CkRv>
+where
+    T: CardTransport,
+    F: FnOnce() -> Result<u32, CkRv>,
+{
+    let (live_directory, resolved_scheme, pin1_status) = match profile {
+        CardSessionProfile::Fineid => {
+            if card.select_pkcs15_application().is_err() {
+                clear_positive(pin_cache);
+                return Err(CKR_DEVICE_ERROR);
+            }
+            let (scheme, status) = match card.pin1_status_and_scheme() {
+                Ok(resolved) => resolved,
+                Err(_status_err) => {
+                    clear_positive(pin_cache);
+                    return Err(CKR_DEVICE_ERROR);
+                }
+            };
+            (None, scheme, status)
+        }
+        CardSessionProfile::Directory(directory) => {
+            let live = match confirm_live_directory_pin1(card, directory) {
+                Ok(live) => live,
+                Err(error) => {
+                    clear_positive(pin_cache);
+                    return Err(error);
+                }
+            };
+            let status = match card.pin_status_for_parameters(&live) {
+                Ok(status) => status,
+                Err(_status_err) => {
+                    clear_positive(pin_cache);
+                    return Err(CKR_DEVICE_ERROR);
+                }
+            };
+            (Some((directory, live)), live.scheme(), status)
+        }
+    };
+    if !pin1_status_permits_reusable_cache(pin1_status, resolved_scheme) {
+        clear_positive(pin_cache);
+    }
+    if let Err(error) = pin1_verify_guard(pin1_status, resolved_scheme) {
+        clear_positive(pin_cache);
+        return Err(error);
+    }
+    let serial = match live_token_serial_in_application(
+        card,
+        live_directory.map(|(dir, _)| dir.application_aid()),
+        resolved_scheme,
+    ) {
+        Ok(serial) => serial,
+        Err(error) => {
+            clear_positive(pin_cache);
+            return Err(error);
+        }
+    };
+    let card_events = match read_card_events() {
+        Ok(events) => events,
+        Err(error) => {
+            clear_positive(pin_cache);
+            return Err(error);
+        }
+    };
+    // The cache mutex is bookkeeping and is never held across a card
+    // exchange: rejection memory is consulted and released before
+    // the VERIFY, and the answer is settled under a second lock. The
+    // reader's lane, held by `card_login`, serialises PIN-bearing
+    // operations.
+    {
+        let mut cache = pin_cache.lock().map_err(|_poisoned| CKR_DEVICE_ERROR)?;
+        if cache.is_rejected(&serial, &pin1) {
+            cache.clear_positive();
+            return Err(CKR_PIN_INCORRECT);
+        }
+    }
+    let secret = refineid_auth::UnvalidatedSecret::from_owned_bytes(pin1.as_bytes().to_vec());
+    let Ok(pin1_val) = refineid_auth::Pin1::reconstruct(secret) else {
+        clear_positive(pin_cache);
+        return Err(CKR_PIN_INCORRECT);
+    };
+    if let Some((_, live)) = live_directory
+        && live
+            .check_length(CredentialRole::Pin1, pin1_val.digit_count())
+            .is_err()
+    {
+        clear_positive(pin_cache);
+        return Err(CKR_PIN_LEN_RANGE);
+    }
+    let outcome = match live_directory {
+        Some((_, live)) => card.verify_pin1_with_parameters(&live, pin1_val),
+        None => card.verify_pin1_with_scheme(resolved_scheme, pin1_val),
+    };
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(AuthError::RetryFloor(refusal)) => {
+            clear_positive(pin_cache);
+            return Err(retry_floor_rv(refusal));
+        }
+        Err(AuthError::PinLength(_)) => {
+            clear_positive(pin_cache);
+            return Err(CKR_PIN_LEN_RANGE);
+        }
+        Err(AuthError::Pin2ChangeRequired) => {
+            clear_positive(pin_cache);
+            return Err(CKR_PIN_EXPIRED);
+        }
+        Err(
+            AuthError::Transport(_)
+            | AuthError::Outcome(_)
+            | AuthError::Command(_)
+            | AuthError::UnsupportedSlot { .. },
+        ) => {
+            clear_positive(pin_cache);
+            return Err(CKR_DEVICE_ERROR);
+        }
+    };
+    let mut cache = pin_cache.lock().map_err(|_poisoned| CKR_DEVICE_ERROR)?;
+    match live_directory {
+        Some((_, live)) => {
+            settle_directory_login(&mut cache, serial, card_events, live, pin1, outcome)
+        }
+        None => settle_login(
+            &mut cache,
+            serial,
+            card_events,
+            resolved_scheme,
+            pin1,
+            outcome,
+        ),
+    }
+}
+
 /// Settle a `C_Login` VERIFY by the card's answer: hold an accepted
-/// value when `pin1_status`, read before the VERIFY, was pristine,
-/// stage it for one operation otherwise; remember a refused value as
-/// rejected; keep nothing for a blocked PIN or any other status word.
+/// value under `scheme` (whose counter the card has restored to its
+/// profile's retry limit); remember a refused value as rejected;
+/// clear any held value for a blocked PIN or any other status word.
 fn settle_login(
     cache: &mut PinSafetyCache,
     serial: TokenSerial,
     card_events: u32,
+    scheme: PinReferenceScheme,
     pin1: PinBytes,
-    pin1_status: PinStatus,
     outcome: VerifyOutcome,
 ) -> Result<(), CkRv> {
     match outcome {
-        VerifyOutcome::Ok => {
-            let stored = if pin1_status_permits_reusable_cache(pin1_status) {
-                cache.store_pin1(serial, card_events, pin1)
-            } else {
-                cache.stage_pin1_once(serial, card_events, pin1)
-            };
-            stored.map_err(|_rejected| CKR_PIN_INCORRECT)
-        }
+        VerifyOutcome::Ok => cache
+            .store_pin1(serial, card_events, scheme, pin1)
+            .inspect_err(|_rejected| cache.clear_positive())
+            .map_err(|_rejected| CKR_PIN_INCORRECT),
         VerifyOutcome::WrongPin { .. } => {
             cache.record_rejected(&serial, &pin1);
             Err(CKR_PIN_INCORRECT)
         }
-        VerifyOutcome::Locked => Err(CKR_PIN_LOCKED),
-        VerifyOutcome::Other(_sw) => Err(CKR_DEVICE_ERROR),
+        VerifyOutcome::Locked => {
+            cache.clear_positive();
+            Err(CKR_PIN_LOCKED)
+        }
+        VerifyOutcome::Other(_sw) => {
+            cache.clear_positive();
+            Err(CKR_DEVICE_ERROR)
+        }
+    }
+}
+
+/// Settle a `C_Login` VERIFY for an ISO/IEC 7816-15 directory-discovered
+/// card, binding the held PIN1 to the exact live [`CardPinParameters`].
+fn settle_directory_login(
+    cache: &mut PinSafetyCache,
+    serial: TokenSerial,
+    card_events: u32,
+    parameters: CardPinParameters,
+    pin1: PinBytes,
+    outcome: VerifyOutcome,
+) -> Result<(), CkRv> {
+    match outcome {
+        VerifyOutcome::Ok => cache
+            .store_pin1_with_parameters(serial, card_events, parameters, pin1)
+            .inspect_err(|_rejected| cache.clear_positive())
+            .map_err(|_rejected| CKR_PIN_INCORRECT),
+        VerifyOutcome::WrongPin { .. } => {
+            cache.record_rejected(&serial, &pin1);
+            Err(CKR_PIN_INCORRECT)
+        }
+        VerifyOutcome::Locked => {
+            cache.clear_positive();
+            Err(CKR_PIN_LOCKED)
+        }
+        VerifyOutcome::Other(_sw) => {
+            cache.clear_positive();
+            Err(CKR_DEVICE_ERROR)
+        }
     }
 }
 
@@ -1942,19 +2763,22 @@ fn settle_login(
 /// read for the cache's sake, so a refusal is reported before the held
 /// or typed value is consulted. The VERIFY applies the same rule itself
 /// on its own probe; this is the same answer earlier, not a second
-/// rule. A PIN 1 at two or one tries left answers as locked, since this
-/// module never spends those attempts; a counter the card did not report
-/// is a device error. At no tries left or blocked the VERIFY goes to the
+/// rule. A PIN 1 at one try left answers as locked, since this
+/// module never spends the last attempt (on a three-try Estonian eID
+/// card, two wrong entries drop the counter to one and hit this floor on
+/// the next login, intentionally surfacing `CKR_PIN_LOCKED` rather than
+/// risking lockout); a counter above the profile's limit or unreadable is
+/// a device error. At no tries left or blocked the VERIFY goes to the
 /// card, whose answer is reported.
-const fn pin1_verify_guard(status: PinStatus) -> Result<(), CkRv> {
-    match check_retry_floor(FlooredCredential::Pin1, status) {
+const fn pin1_verify_guard(status: PinStatus, scheme: PinReferenceScheme) -> Result<(), CkRv> {
+    match check_retry_floor_with_scheme(FlooredCredential::Pin1, status, scheme) {
         Ok(()) => Ok(()),
         Err(refusal) => Err(retry_floor_rv(refusal)),
     }
 }
 
 /// The return value a retry-floor refusal answers: `CKR_PIN_LOCKED` at
-/// two or one tries left, `CKR_DEVICE_ERROR` at a counter the card did
+/// one try left, `CKR_DEVICE_ERROR` at a counter the card did
 /// not report.
 const fn retry_floor_rv(refusal: RetryFloorRefusal) -> CkRv {
     match refusal {
@@ -1963,59 +2787,99 @@ const fn retry_floor_rv(refusal: RetryFloorRefusal) -> CkRv {
     }
 }
 
-fn live_token_serial<T: CardTransport>(card: &mut T) -> Result<TokenSerial, CkRv> {
-    card.read_token_info()
-        .map_err(|_read_err| CKR_DEVICE_ERROR)?
-        .serial_number_hex()
-        .cloned()
-        .map(render_token_serial)
-        .filter(|serial| !serial.as_str().is_empty())
-        .ok_or(CKR_DEVICE_ERROR)
+/// Read the live card's binding serial for [`PinSafetyCache`].
+///
+/// Prefers EF.TokenInfo under `aid` (or the standard PKCS#15 AID when
+/// `aid` is `None`). If an Estonian card lacks a usable EF.TokenInfo
+/// serial (non-transport, non-security-status failure), falls back to
+/// its printed document number (matching [`build_token_objects`]) and
+/// immediately re-selects `aid` (or the PKCS#15 application) because
+/// `read_document_number` traverses from the MF.
+fn live_token_serial_in_application<T: CardTransport>(
+    card: &mut T,
+    aid: Option<&Aid>,
+    scheme: PinReferenceScheme,
+) -> Result<TokenSerial, CkRv> {
+    let token_info = match aid {
+        Some(aid) => card.read_token_info_in_application(aid),
+        None => card.read_token_info(),
+    };
+    match token_info {
+        Ok(info) => {
+            if let Some(serial) = info
+                .serial_number_hex()
+                .cloned()
+                .map(render_token_serial)
+                .filter(|serial| !serial.as_str().is_empty())
+            {
+                return Ok(serial);
+            }
+        }
+        Err(
+            Pkcs15Error::Transport(_)
+            | Pkcs15Error::Outcome(_)
+            | Pkcs15Error::Aid(_)
+            | Pkcs15Error::Command(_)
+            | Pkcs15Error::Status(
+                StatusWord::SecurityNotSatisfied | StatusWord::SmDataObjectsIncorrect,
+            ),
+        ) => {
+            return Err(CKR_DEVICE_ERROR);
+        }
+        Err(
+            Pkcs15Error::Status(_)
+            | Pkcs15Error::Empty
+            | Pkcs15Error::TooLarge
+            | Pkcs15Error::InvalidData(_),
+        ) => {}
+    }
+    if scheme == PinReferenceScheme::Estonian {
+        let number = card
+            .read_document_number()
+            .map_err(|_read_err| CKR_DEVICE_ERROR)?;
+        match aid {
+            Some(aid) => card.select_application(aid),
+            None => card.select_pkcs15_application(),
+        }
+        .map_err(|_select_err| CKR_DEVICE_ERROR)?;
+        let serial = TokenSerial::new(number.as_str().to_owned());
+        if !serial.as_str().is_empty() {
+            return Ok(serial);
+        }
+    }
+    Err(CKR_DEVICE_ERROR)
 }
 
 fn clear_positive(pin_cache: &Arc<Mutex<PinSafetyCache>>) {
-    if let Ok(mut cache) = pin_cache.lock() {
-        cache.clear_positive();
-    }
+    pin_cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear_positive();
 }
 
-/// Change PIN1 on the card at `reader_name`.
+/// Change PIN1 on the card at `reader` under `profile`.
 ///
 /// Only compiled into the `pin-change` build; the default
 /// (login-only) beta stubs `C_SetPIN`, so this has no caller there.
 ///
-/// Mirrors [`card_sign`]'s proven chain: open the card, select the
-/// PKCS#15 application (reference-data commands are refused from MF
-/// context the same way VERIFY is), resolve the card's numbering with
-/// a counter-safe probe, read the PIN lengths the card accepts under
-/// that numbering, then run `CHANGE REFERENCE DATA` with the current +
-/// new PIN pair in one command -- no prior VERIFY is needed. The change
-/// reads PIN 1's counter and applies the retry floor itself before the
-/// command goes out. The card is dropped before returning. On `Ok`
-/// the card has reset the retry counter and cleared its PIN
-/// presentation, so the caller must refresh any cached PIN1.
-///
-/// Typed inputs cross the boundary owned: [`ReaderId`] names the
-/// reader and both PINs are consumed (their buffers zeroize on
-/// drop), matching [`refineid_lib_core::auth::PinOps::change_pin`].
-///
 /// # Errors
 /// [`CKR_PIN_INCORRECT`] when the current PIN is wrong,
 /// [`CKR_PIN_LOCKED`] when the slot is blocked or the retry floor
-/// refuses the change at two or one tries left,
+/// refuses the change at one try left,
 /// [`CKR_PIN_LEN_RANGE`] when the new PIN's length is outside the
-/// FINEID bounds or the lengths the card accepts,
+/// card's accepted bounds,
 /// [`CKR_DEVICE_ERROR`] on any card / transport failure, an unreadable
-/// counter among them.
+/// counter, or a directory EF.AOD confirmation failure.
 #[cfg(feature = "pin-change")]
 #[expect(
     clippy::redundant_pub_crate,
     reason = "private root module helper is called from sibling api module; plain pub would violate the public-surface typing grep"
 )]
-pub(super) fn card_change_pin1(
+pub(super) fn card_change_pin1_with_profile(
     reader: &ReaderId,
     current_pin1: PinBytes,
     new_pin1: PinBytes,
+    profile: &CardSessionProfile,
 ) -> Result<(), CkRv> {
     let backend = PcscBackend;
     // SELECT -> probe -> length read -> CHANGE REFERENCE DATA is one
@@ -2024,53 +2888,155 @@ pub(super) fn card_change_pin1(
     let card = backend
         .open_session(reader, ReaderAccessCap::PinSequence)
         .map_err(|_open_err| CKR_DEVICE_ERROR)?;
-    card.pin_sequence(|mut card| -> Result<(), CkRv> {
-        card.select_pkcs15_application()
-            .map_err(|_select_err| CKR_DEVICE_ERROR)?;
-        // The empty-body VERIFY probe consumes no retry and resolves the
-        // numbering the length read and the change address. The change
-        // itself probes PIN 1's counter again and applies the retry
-        // floor before CHANGE REFERENCE DATA.
-        let scheme = card
-            .resolve_pin_reference_scheme()
-            .map_err(|_probe_err| CKR_DEVICE_ERROR)?;
-        let curr_secret =
-            refineid_auth::UnvalidatedSecret::from_owned_bytes(current_pin1.as_bytes().to_vec());
-        let Ok(curr_pin) = refineid_auth::Pin1::reconstruct(curr_secret) else {
-            return Err(CKR_PIN_INCORRECT);
-        };
-        let new_secret =
-            refineid_auth::UnvalidatedSecret::from_owned_bytes(new_pin1.as_bytes().to_vec());
-        let Ok(new_pin) = refineid_auth::Pin1::reconstruct(new_secret) else {
-            return Err(CKR_PIN_LEN_RANGE);
-        };
-        // Reads only; no retry counter is touched.
-        let lengths = card
-            .read_card_pin_lengths_with_scheme(scheme)
-            .map_err(|_lengths_err| CKR_DEVICE_ERROR)?;
-        // A current PIN of a length the card does not accept cannot be
-        // the card's PIN1, so it is refused as incorrect, as above;
-        // the length refusal left for `change_pin1` is the new PIN's.
-        if lengths.check_pin1(&curr_pin).is_err() {
-            return Err(CKR_PIN_INCORRECT);
-        }
-        let outcome = card
-            .change_pin1(&lengths, curr_pin, new_pin)
-            .map_err(|change_err| match change_err {
-                refineid_auth::AuthError::PinLength(_) => CKR_PIN_LEN_RANGE,
-                refineid_auth::AuthError::RetryFloor(refusal) => retry_floor_rv(refusal),
-                refineid_auth::AuthError::Transport(_)
-                | refineid_auth::AuthError::Outcome(_)
-                | refineid_auth::AuthError::Command(_) => CKR_DEVICE_ERROR,
-            })?;
-        match outcome {
-            refineid_auth::ManageOutcome::Ok => Ok(()),
-            refineid_auth::ManageOutcome::WrongCredential { .. } => Err(CKR_PIN_INCORRECT),
-            refineid_auth::ManageOutcome::Locked => Err(CKR_PIN_LOCKED),
-            refineid_auth::ManageOutcome::Other(_sw) => Err(CKR_DEVICE_ERROR),
-        }
+    card.pin_sequence(|mut card| {
+        run_card_change_pin1_with_profile(&mut card, current_pin1, new_pin1, profile)
     })
     .map_err(|_transaction_err| CKR_DEVICE_ERROR)?
+}
+
+#[cfg(feature = "pin-change")]
+fn run_card_change_pin1_with_profile<T: CardTransport>(
+    card: &mut T,
+    current_pin1: PinBytes,
+    new_pin1: PinBytes,
+    profile: &CardSessionProfile,
+) -> Result<(), CkRv> {
+    let curr_secret =
+        refineid_auth::UnvalidatedSecret::from_owned_bytes(current_pin1.as_bytes().to_vec());
+    let Ok(curr_pin) = refineid_auth::Pin1::reconstruct(curr_secret) else {
+        return Err(CKR_PIN_INCORRECT);
+    };
+    let new_secret =
+        refineid_auth::UnvalidatedSecret::from_owned_bytes(new_pin1.as_bytes().to_vec());
+    let Ok(new_pin) = refineid_auth::Pin1::reconstruct(new_secret) else {
+        return Err(CKR_PIN_LEN_RANGE);
+    };
+    let outcome = match profile {
+        CardSessionProfile::Fineid => {
+            card.select_pkcs15_application()
+                .map_err(|_select_err| CKR_DEVICE_ERROR)?;
+            // The empty-body VERIFY probe consumes no retry and resolves the
+            // numbering the length read and the change address. The change
+            // itself probes PIN 1's counter again and applies the retry
+            // floor before CHANGE REFERENCE DATA.
+            let scheme = card
+                .resolve_pin_reference_scheme()
+                .map_err(|_probe_err| CKR_DEVICE_ERROR)?;
+            // Reads only; no retry counter is touched.
+            let lengths = card
+                .read_card_pin_lengths_with_scheme(scheme)
+                .map_err(|_lengths_err| CKR_DEVICE_ERROR)?;
+            // A current PIN of a length the card does not accept cannot be
+            // the card's PIN1, so it is refused as incorrect, as above;
+            // the length refusal left for `change_pin1` is the new PIN's.
+            if lengths.check_pin1(&curr_pin).is_err() {
+                return Err(CKR_PIN_INCORRECT);
+            }
+            card.change_pin1(&lengths, curr_pin, new_pin)
+        }
+        CardSessionProfile::Directory(directory) => {
+            let live = confirm_live_directory_pin1(card, directory)?;
+            if live
+                .check_length(CredentialRole::Pin1, curr_pin.digit_count())
+                .is_err()
+            {
+                return Err(CKR_PIN_INCORRECT);
+            }
+            if live
+                .check_length(CredentialRole::Pin1, new_pin.digit_count())
+                .is_err()
+            {
+                return Err(CKR_PIN_LEN_RANGE);
+            }
+            card.change_pin1_with_parameters(&live, curr_pin, new_pin)
+        }
+    }
+    .map_err(|change_err| match change_err {
+        AuthError::PinLength(_) => CKR_PIN_LEN_RANGE,
+        AuthError::RetryFloor(refusal) => retry_floor_rv(refusal),
+        AuthError::Pin2ChangeRequired => CKR_PIN_EXPIRED,
+        AuthError::Transport(_)
+        | AuthError::Outcome(_)
+        | AuthError::Command(_)
+        | AuthError::UnsupportedSlot { .. } => CKR_DEVICE_ERROR,
+    })?;
+    match outcome {
+        refineid_auth::ManageOutcome::Ok => Ok(()),
+        refineid_auth::ManageOutcome::WrongCredential { .. } => Err(CKR_PIN_INCORRECT),
+        refineid_auth::ManageOutcome::Locked => Err(CKR_PIN_LOCKED),
+        refineid_auth::ManageOutcome::Other(_sw) => Err(CKR_DEVICE_ERROR),
+    }
+}
+
+#[cfg(test)]
+mod personal_code_tests {
+    use super::PersonalCode;
+
+    #[test]
+    fn the_code_is_the_last_segment_of_the_common_name() {
+        for (common_name, expected) in [
+            ("TESTI,MATTI TAPIO,39901010000", "39901010000"),
+            ("TESTI,MATTI TAPIO,39901010000 ", "39901010000"),
+            ("TESTI,MATTI TAPIO,39901010000,", "39901010000"),
+            ("TESTI MATTI TAPIO 12345678X", "12345678X"),
+            ("TESTI MATTI TAPIO 12345678X ", "12345678X"),
+        ] {
+            let code = PersonalCode::from_subject_common_name(common_name)
+                .unwrap_or_else(|| panic!("{common_name:?} names a code"));
+            assert_eq!(code.into_string(), expected);
+        }
+    }
+
+    #[test]
+    fn the_serial_number_carries_the_code_and_the_estonian_prefix_is_stripped() {
+        for (value, expected) in [
+            ("PNOEE-39901010000", "39901010000"),
+            (" PNOEE-39901010000 ", "39901010000"),
+            ("12345678X", "12345678X"),
+            (" 12345678X ", "12345678X"),
+        ] {
+            let code = PersonalCode::from_serial_number(value)
+                .unwrap_or_else(|| panic!("{value:?} names a code"));
+            assert_eq!(code.into_string(), expected);
+        }
+    }
+
+    #[test]
+    fn a_serial_number_without_a_holder_code_shape_is_refused() {
+        for value in [
+            "PNOEE-3990101000",
+            "PNOEE-39901010000X",
+            "PNOEE-12345678X",
+            "PNOEE- 39901010000",
+            "1234567",
+            "12345678!",
+            "123456789012",
+            "",
+        ] {
+            assert!(
+                PersonalCode::from_serial_number(value).is_none(),
+                "{value:?} must not parse as a personal code"
+            );
+        }
+    }
+
+    #[test]
+    fn a_common_name_without_a_code_names_no_personal_code() {
+        for common_name in [
+            "TESTI MATTI",
+            "ACME OY 2024",
+            "TESTI,MATTI,12345",
+            "TESTI,MATTI,123456",
+            "TESTI MATTI 140378-71J",
+            "TESTI MATTI 123456789012345678901",
+            "TESTI MATTI 1234567!",
+        ] {
+            assert!(
+                PersonalCode::from_subject_common_name(common_name).is_none(),
+                "{common_name:?} must not parse as a personal code"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2090,30 +3056,66 @@ mod tests {
     use crate::ck::{CKR_DEVICE_ERROR, CKR_PIN_LOCKED};
 
     #[test]
-    fn pin1_verify_guard_refuses_the_last_two_tries_and_an_unreadable_counter() {
+    fn pin1_verify_guard_refuses_the_last_try_and_an_unreadable_counter() {
         let retries = |count| {
             PinRetries::from_nibble(count).expect("test retry count fits the status-word nibble")
         };
+        let citizen = refineid_auth::PinReferenceScheme::Citizen;
+        let estonian = refineid_auth::PinReferenceScheme::Estonian;
 
-        assert_eq!(pin1_verify_guard(PinStatus::Remaining(retries(5))), Ok(()));
-        assert_eq!(pin1_verify_guard(PinStatus::Remaining(retries(4))), Ok(()));
-        assert_eq!(pin1_verify_guard(PinStatus::Remaining(retries(3))), Ok(()));
         assert_eq!(
-            pin1_verify_guard(PinStatus::Remaining(retries(2))),
+            pin1_verify_guard(PinStatus::Remaining(retries(5)), citizen),
+            Ok(())
+        );
+        assert_eq!(
+            pin1_verify_guard(PinStatus::Remaining(retries(4)), citizen),
+            Ok(())
+        );
+        assert_eq!(
+            pin1_verify_guard(PinStatus::Remaining(retries(3)), citizen),
+            Ok(())
+        );
+        assert_eq!(
+            pin1_verify_guard(PinStatus::Remaining(retries(2)), citizen),
+            Ok(())
+        );
+        assert_eq!(
+            pin1_verify_guard(PinStatus::Remaining(retries(3)), estonian),
+            Ok(())
+        );
+        assert_eq!(
+            pin1_verify_guard(PinStatus::Remaining(retries(2)), estonian),
+            Ok(())
+        );
+        assert_eq!(
+            pin1_verify_guard(PinStatus::Remaining(retries(4)), estonian),
+            Err(CKR_DEVICE_ERROR)
+        );
+        assert_eq!(
+            pin1_verify_guard(PinStatus::Remaining(retries(1)), citizen),
             Err(CKR_PIN_LOCKED)
         );
         assert_eq!(
-            pin1_verify_guard(PinStatus::Remaining(retries(1))),
+            pin1_verify_guard(PinStatus::Remaining(retries(1)), estonian),
             Err(CKR_PIN_LOCKED)
         );
         // At no tries left or blocked the VERIFY goes to the card, which
         // answers blocked and spends nothing.
-        assert_eq!(pin1_verify_guard(PinStatus::Remaining(retries(0))), Ok(()));
-        assert_eq!(pin1_verify_guard(PinStatus::Locked), Ok(()));
-        assert_eq!(pin1_verify_guard(PinStatus::Verified), Ok(()));
-        assert_eq!(pin1_verify_guard(PinStatus::NoInfo), Err(CKR_DEVICE_ERROR));
         assert_eq!(
-            pin1_verify_guard(PinStatus::Other(StatusWord::from_bytes(0x6F, 0x00))),
+            pin1_verify_guard(PinStatus::Remaining(retries(0)), citizen),
+            Ok(())
+        );
+        assert_eq!(pin1_verify_guard(PinStatus::Locked, citizen), Ok(()));
+        assert_eq!(pin1_verify_guard(PinStatus::Verified, citizen), Ok(()));
+        assert_eq!(
+            pin1_verify_guard(PinStatus::NoInfo, citizen),
+            Err(CKR_DEVICE_ERROR)
+        );
+        assert_eq!(
+            pin1_verify_guard(
+                PinStatus::Other(StatusWord::from_bytes(0x6F, 0x00)),
+                citizen
+            ),
             Err(CKR_DEVICE_ERROR)
         );
     }
@@ -2141,6 +3143,34 @@ mod tests {
         assert_eq!(ObjectKind::PrivateKey.handle(), OBJ_PRIVATE_KEY);
         assert_eq!(ObjectKind::PublicKey.handle(), OBJ_PUBLIC_KEY);
         assert_eq!(ObjectKind::Profile.handle(), OBJ_PROFILE);
+    }
+
+    /// Optional key attributes are answered explicitly, including the
+    /// operations this token does not perform and the key pair's on-card
+    /// generation.
+    #[test]
+    fn key_locality_and_unused_usages_are_answered() {
+        use crate::ck::{CK_FALSE, CK_TRUE, CKA_DECRYPT, CKA_LOCAL, CKA_VERIFY_RECOVER};
+
+        const TEST_CERT_DER: &[u8] =
+            include_bytes!("../test-certs/fineid-intermediate-01-citizen-g4e.der");
+        let objects =
+            super::TokenObjects::from_cert_der(TEST_CERT_DER.to_vec(), super::KeyGate::Login)
+                .expect("token objects from cert der");
+        let value = |kind, attr| {
+            objects
+                .attribute(kind, attr)
+                .and_then(|value| value.as_bytes().map(<[u8]>::to_vec))
+                .expect("attribute present")
+        };
+
+        assert_eq!(
+            value(ObjectKind::PublicKey, CKA_VERIFY_RECOVER),
+            vec![CK_FALSE]
+        );
+        assert_eq!(value(ObjectKind::PublicKey, CKA_LOCAL), vec![CK_TRUE]);
+        assert_eq!(value(ObjectKind::PrivateKey, CKA_DECRYPT), vec![CK_FALSE]);
+        assert_eq!(value(ObjectKind::PrivateKey, CKA_LOCAL), vec![CK_TRUE]);
     }
 
     /// The profile object is a constant of the module: a public,
@@ -2497,6 +3527,493 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn only_the_leafs_issuing_chain_is_selected() {
+        const LEAF_DER: &[u8] =
+            include_bytes!("../test-certs/fineid-intermediate-01-citizen-g4e.der");
+        const ROOT_DER: &[u8] = include_bytes!("../test-certs/dvv-gov-root-ca-g3-ecc.der");
+        const UNRELATED_DER: &[u8] = include_bytes!("../test-certs/dvv-gov-root-ca-g3-rsa.der");
+        let leaf = OwnedCert::from_der(LEAF_DER).expect("valid leaf");
+        let root = OwnedCert::from_der(ROOT_DER).expect("valid root");
+        let unrelated = OwnedCert::from_der(UNRELATED_DER).expect("valid unrelated CA");
+
+        let chain = super::ca_chain_for_leaf(&leaf, &[unrelated, root.clone()]);
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].as_der(), root.as_der());
+    }
+
+    #[test]
+    fn reissued_ca_with_same_dn_and_new_key_prefers_on_card_ca_over_cached_and_keeps_cka_trusted_false()
+     {
+        use refineid_cms::oid::known;
+        use refineid_cms::testkit::{self, CertificateSpec, TestCurve, TestKey};
+        use refineid_cms::x509::DateTime;
+
+        const VALID_FROM_YEAR: u16 = 2020;
+        const VALID_UNTIL_YEAR: u16 = 2049;
+        const JAN: u8 = 1;
+        const DEC: u8 = 12;
+        const LAST_DEC_DAY: u8 = 31;
+        const SERIAL_ROOT: u8 = 1;
+        const SERIAL_OLD_CA: u8 = 2;
+        const SERIAL_NEW_CA: u8 = 3;
+        const SERIAL_LEAF: u8 = 4;
+        const OLD_CA_SKI: &[u8] = &[0x11; 20];
+        const NEW_CA_SKI: &[u8] = &[0x22; 20];
+        const ROOT_SKI: &[u8] = &[0x33; 20];
+
+        let not_before = DateTime::new(VALID_FROM_YEAR, JAN, JAN, 0, 0, 0).expect("valid date");
+        let not_after =
+            DateTime::new(VALID_UNTIL_YEAR, DEC, LAST_DEC_DAY, 0, 0, 0).expect("valid date");
+
+        let root_key = TestKey::derive(TestCurve::P384, b"issue-388-root");
+        let old_ca_key = TestKey::derive(TestCurve::P384, b"issue-388-old-ca");
+        let new_ca_key = TestKey::derive(TestCurve::P384, b"issue-388-new-ca");
+        let leaf_key = TestKey::derive(TestCurve::P384, b"issue-388-leaf");
+
+        let ski_ext = |id: &[u8]| {
+            testkit::extension(
+                known::SUBJECT_KEY_IDENTIFIER,
+                false,
+                &testkit::tlv(testkit::OCTET_STRING, id),
+            )
+        };
+        let aki_ext = |id: &[u8]| {
+            testkit::extension(
+                known::AUTHORITY_KEY_IDENTIFIER,
+                false,
+                &testkit::tlv(
+                    testkit::SEQUENCE,
+                    testkit::tlv(testkit::CONTEXT_0_PRIMITIVE, id),
+                ),
+            )
+        };
+
+        let mut root_exts = testkit::ca_extensions();
+        root_exts.push(ski_ext(ROOT_SKI));
+        let root_der = testkit::certificate(
+            &CertificateSpec {
+                serial: SERIAL_ROOT,
+                subject: "Synthetic Root CA",
+                issuer: "Synthetic Root CA",
+                not_before,
+                not_after,
+                extensions: root_exts,
+            },
+            &root_key,
+            &root_key,
+        );
+
+        let mut old_ca_exts = testkit::ca_extensions();
+        old_ca_exts.push(ski_ext(OLD_CA_SKI));
+        old_ca_exts.push(aki_ext(ROOT_SKI));
+        let old_ca_der = testkit::certificate(
+            &CertificateSpec {
+                serial: SERIAL_OLD_CA,
+                subject: "Synthetic Issuing CA",
+                issuer: "Synthetic Root CA",
+                not_before,
+                not_after,
+                extensions: old_ca_exts,
+            },
+            &old_ca_key,
+            &root_key,
+        );
+
+        let mut new_ca_exts = testkit::ca_extensions();
+        new_ca_exts.push(ski_ext(NEW_CA_SKI));
+        new_ca_exts.push(aki_ext(ROOT_SKI));
+        let new_ca_der = testkit::certificate(
+            &CertificateSpec {
+                serial: SERIAL_NEW_CA,
+                subject: "Synthetic Issuing CA",
+                issuer: "Synthetic Root CA",
+                not_before,
+                not_after,
+                extensions: new_ca_exts,
+            },
+            &new_ca_key,
+            &root_key,
+        );
+
+        let leaf_der = testkit::certificate(
+            &CertificateSpec {
+                serial: SERIAL_LEAF,
+                subject: "Synthetic Cardholder",
+                issuer: "Synthetic Issuing CA",
+                not_before,
+                not_after,
+                extensions: vec![aki_ext(NEW_CA_SKI)],
+            },
+            &leaf_key,
+            &new_ca_key,
+        );
+
+        struct FileCard {
+            auth_cert: Vec<u8>,
+            issuing_ca: Vec<u8>,
+            root_ca: Vec<u8>,
+            selected_fid: Option<u16>,
+            ca_slot_reads: usize,
+        }
+
+        impl refineid_apdu::CardTransport for FileCard {
+            type Error = String;
+
+            fn transmit(
+                &mut self,
+                command: &refineid_apdu::CommandApdu,
+            ) -> Result<refineid_apdu::TransportOutcome, Self::Error> {
+                const INS_SELECT: u8 = 0xA4;
+                const INS_READ_BINARY: u8 = 0xB0;
+                const P1_SELECT_BY_NAME: u8 = 0x04;
+                const FID_MF: u16 = 0x3F00;
+                const FID_PKCS15_DF: u16 = 0x5015;
+                const FID_AUTH: u16 = 0x4331;
+                const FID_ISSUING_CA: u16 = 0x4336;
+                const FID_ROOT_CA: u16 = 0x4334;
+                const CHUNK_LIMIT: usize = 256;
+                const SW_INS_NOT_SUPPORTED: u16 = 0x6D00;
+
+                let raw = command.as_bytes();
+                let ins = raw.get(1).copied().unwrap_or(0);
+                let p1 = raw.get(2).copied().unwrap_or(0);
+                let p2 = raw.get(3).copied().unwrap_or(0);
+
+                if ins == INS_SELECT {
+                    if p1 == P1_SELECT_BY_NAME {
+                        self.selected_fid = None;
+                        return Ok(refineid_apdu::TransportOutcome::Response(apdu_response(
+                            &[],
+                            StatusWord::Success,
+                        )));
+                    }
+                    let lc = usize::from(raw.get(4).copied().unwrap_or(0));
+                    let data = raw.get(5..5 + lc).unwrap_or(&[]);
+                    if data.len() == 2 {
+                        let fid = u16::from_be_bytes([data[0], data[1]]);
+                        if fid == FID_ISSUING_CA || fid == FID_ROOT_CA {
+                            self.ca_slot_reads = self.ca_slot_reads.saturating_add(1);
+                        }
+                        if matches!(fid, FID_MF | FID_PKCS15_DF) {
+                            self.selected_fid = None;
+                            return Ok(refineid_apdu::TransportOutcome::Response(apdu_response(
+                                &[],
+                                StatusWord::Success,
+                            )));
+                        }
+                        if matches!(fid, FID_AUTH | FID_ISSUING_CA | FID_ROOT_CA) {
+                            self.selected_fid = Some(fid);
+                            return Ok(refineid_apdu::TransportOutcome::Response(apdu_response(
+                                &[],
+                                StatusWord::Success,
+                            )));
+                        }
+                    }
+                    self.selected_fid = None;
+                    return Ok(refineid_apdu::TransportOutcome::Response(apdu_response(
+                        &[],
+                        StatusWord::FileNotFound,
+                    )));
+                }
+                if ins == INS_READ_BINARY {
+                    let file: &[u8] = match self.selected_fid {
+                        Some(FID_AUTH) => &self.auth_cert,
+                        Some(FID_ISSUING_CA) => &self.issuing_ca,
+                        Some(FID_ROOT_CA) => &self.root_ca,
+                        _ => {
+                            return Ok(refineid_apdu::TransportOutcome::Response(apdu_response(
+                                &[],
+                                StatusWord::FileNotFound,
+                            )));
+                        }
+                    };
+                    let offset = usize::from(u16::from_be_bytes([p1, p2]));
+                    if offset >= file.len() {
+                        return Ok(refineid_apdu::TransportOutcome::Response(apdu_response(
+                            &[],
+                            StatusWord::EndOfFile,
+                        )));
+                    }
+                    let le_byte = raw.get(4).copied().unwrap_or(0);
+                    let wanted = if le_byte == 0 {
+                        CHUNK_LIMIT
+                    } else {
+                        usize::from(le_byte)
+                    };
+                    let end = offset.saturating_add(wanted).min(file.len());
+                    let sw = if end == file.len() {
+                        StatusWord::EndOfFile
+                    } else {
+                        StatusWord::Success
+                    };
+                    return Ok(refineid_apdu::TransportOutcome::Response(apdu_response(
+                        &file[offset..end],
+                        sw,
+                    )));
+                }
+                Ok(refineid_apdu::TransportOutcome::Response(apdu_response(
+                    &[],
+                    StatusWord::Other(SW_INS_NOT_SUPPORTED),
+                )))
+            }
+
+            fn transmit_credential(
+                &mut self,
+                _command: refineid_apdu::CredentialCommand,
+            ) -> Result<refineid_apdu::TransportOutcome, Self::Error> {
+                Err("credentials not used in token discovery test".to_owned())
+            }
+        }
+
+        let old_ca = OwnedCert::from_der(&old_ca_der).expect("valid old CA");
+        let new_ca = OwnedCert::from_der(&new_ca_der).expect("valid new CA");
+        let root_ca = OwnedCert::from_der(&root_der).expect("valid root CA");
+
+        // Cache contains the superseded CA (same DN, old key) and the root.
+        // The card carries the reissued CA (new key) and the root.
+        let mut card = FileCard {
+            auth_cert: leaf_der.clone(),
+            issuing_ca: new_ca_der.clone(),
+            root_ca: root_der.clone(),
+            selected_fid: None,
+            ca_slot_reads: 0,
+        };
+        let mut persisted = Vec::new();
+        let objects =
+            super::build_token_objects_from_card(&mut card, vec![old_ca, root_ca.clone()], |ca| {
+                persisted.push(ca.as_der().to_vec())
+            })
+            .expect("token discovery succeeds");
+
+        assert!(
+            card.ca_slot_reads >= 2,
+            "stale cached CA with matching DN must not suppress on-card CA reads"
+        );
+        assert!(objects.object_exists(ObjectKind::Ca(0)));
+        assert!(objects.object_exists(ObjectKind::Ca(1)));
+        assert!(!objects.object_exists(ObjectKind::Ca(2)));
+        assert_eq!(
+            objects
+                .ca_attribute(ObjectKind::Ca(0), crate::ck::CKA_VALUE)
+                .and_then(|attr| attr.as_bytes().map(<[u8]>::to_vec)),
+            Some(new_ca.as_der().to_vec())
+        );
+        assert_eq!(
+            objects
+                .ca_attribute(ObjectKind::Ca(1), crate::ck::CKA_VALUE)
+                .and_then(|attr| attr.as_bytes().map(<[u8]>::to_vec)),
+            Some(root_ca.as_der().to_vec())
+        );
+        assert!(persisted.iter().any(|der| der == new_ca.as_der()));
+
+        // Every emitted CA certificate object keeps CKA_TRUSTED = CK_FALSE.
+        for index in 0..2 {
+            assert_eq!(
+                objects
+                    .ca_attribute(ObjectKind::Ca(index), crate::ck::CKA_TRUSTED)
+                    .and_then(|attr| attr.as_bytes().map(<[u8]>::to_vec)),
+                Some(vec![crate::ck::CK_FALSE]),
+                "CA object {index} must never assert CKA_TRUSTED"
+            );
+        }
+
+        // Once the verified chain is cached, subsequent discovery skips on-card CA reads.
+        let mut cached_card = FileCard {
+            auth_cert: leaf_der,
+            issuing_ca: new_ca_der,
+            root_ca: root_der,
+            selected_fid: None,
+            ca_slot_reads: 0,
+        };
+        let cached_objects = super::build_token_objects_from_card(
+            &mut cached_card,
+            vec![new_ca.clone(), root_ca.clone()],
+            |_| {},
+        )
+        .expect("cached token discovery succeeds");
+        assert_eq!(
+            cached_card.ca_slot_reads, 0,
+            "complete verified cached chain must skip on-card CA reads"
+        );
+        assert!(cached_objects.object_exists(ObjectKind::Ca(0)));
+        assert!(cached_objects.object_exists(ObjectKind::Ca(1)));
+        assert!(!cached_objects.object_exists(ObjectKind::Ca(2)));
+        assert_eq!(
+            cached_objects
+                .ca_attribute(ObjectKind::Ca(0), crate::ck::CKA_VALUE)
+                .and_then(|attr| attr.as_bytes().map(<[u8]>::to_vec)),
+            Some(new_ca.as_der().to_vec())
+        );
+        assert_eq!(
+            cached_objects
+                .ca_attribute(ObjectKind::Ca(1), crate::ck::CKA_VALUE)
+                .and_then(|attr| attr.as_bytes().map(<[u8]>::to_vec)),
+            Some(root_ca.as_der().to_vec())
+        );
+    }
+
+    #[test]
+    fn cross_signed_ca_pair_selects_the_ca_that_signed_the_leaf() {
+        use refineid_cms::testkit::{self, CertificateSpec, TestCurve, TestKey};
+
+        const FIRST_DAY: u8 = 1;
+        const LAST_DAY: u8 = 28;
+        const SERIAL_ROOT_A: u8 = 10;
+        const SERIAL_ROOT_B: u8 = 11;
+        const SERIAL_CA_A: u8 = 12;
+        const SERIAL_CA_B: u8 = 13;
+        const SERIAL_LEAF: u8 = 14;
+
+        let root_a_key = TestKey::derive(TestCurve::P256, b"issue-388-cross-root-a");
+        let root_b_key = TestKey::derive(TestCurve::P256, b"issue-388-cross-root-b");
+        let ca_a_key = TestKey::derive(TestCurve::P256, b"issue-388-cross-ca-a");
+        let ca_b_key = TestKey::derive(TestCurve::P256, b"issue-388-cross-ca-b");
+        let leaf_key = TestKey::derive(TestCurve::P256, b"issue-388-cross-leaf");
+
+        let root_a = OwnedCert::from_der(&testkit::certificate(
+            &CertificateSpec {
+                serial: SERIAL_ROOT_A,
+                subject: "Cross Root A",
+                issuer: "Cross Root A",
+                not_before: testkit::day(FIRST_DAY),
+                not_after: testkit::day(LAST_DAY),
+                extensions: testkit::ca_extensions(),
+            },
+            &root_a_key,
+            &root_a_key,
+        ))
+        .expect("valid root A");
+        let root_b = OwnedCert::from_der(&testkit::certificate(
+            &CertificateSpec {
+                serial: SERIAL_ROOT_B,
+                subject: "Cross Root B",
+                issuer: "Cross Root B",
+                not_before: testkit::day(FIRST_DAY),
+                not_after: testkit::day(LAST_DAY),
+                extensions: testkit::ca_extensions(),
+            },
+            &root_b_key,
+            &root_b_key,
+        ))
+        .expect("valid root B");
+        let ca_a = OwnedCert::from_der(&testkit::certificate(
+            &CertificateSpec {
+                serial: SERIAL_CA_A,
+                subject: "Shared Intermediate CA",
+                issuer: "Cross Root A",
+                not_before: testkit::day(FIRST_DAY),
+                not_after: testkit::day(LAST_DAY),
+                extensions: testkit::ca_extensions(),
+            },
+            &ca_a_key,
+            &root_a_key,
+        ))
+        .expect("valid CA A");
+        let ca_b = OwnedCert::from_der(&testkit::certificate(
+            &CertificateSpec {
+                serial: SERIAL_CA_B,
+                subject: "Shared Intermediate CA",
+                issuer: "Cross Root B",
+                not_before: testkit::day(FIRST_DAY),
+                not_after: testkit::day(LAST_DAY),
+                extensions: testkit::ca_extensions(),
+            },
+            &ca_b_key,
+            &root_b_key,
+        ))
+        .expect("valid CA B");
+        let leaf = OwnedCert::from_der(&testkit::certificate(
+            &CertificateSpec {
+                serial: SERIAL_LEAF,
+                subject: "Cross Leaf",
+                issuer: "Shared Intermediate CA",
+                not_before: testkit::day(FIRST_DAY),
+                not_after: testkit::day(LAST_DAY),
+                extensions: Vec::new(),
+            },
+            &leaf_key,
+            &ca_b_key,
+        ))
+        .expect("valid leaf");
+
+        // Even with CA A placed first, signature verification selects CA B -> Root B.
+        let chain = super::ca_chain_for_leaf(&leaf, &[ca_a, root_a, ca_b.clone(), root_b.clone()]);
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0].as_der(), ca_b.as_der());
+        assert_eq!(chain[1].as_der(), root_b.as_der());
+    }
+
+    #[test]
+    fn reencoded_semantically_equal_dn_links_to_signing_ca() {
+        use refineid_cms::oid::known;
+        use refineid_cms::testkit::{self, TestCurve, TestKey};
+
+        const FIRST_DAY: u8 = 1;
+        const LAST_DAY: u8 = 28;
+        const SERIAL_CA: u8 = 20;
+        const SERIAL_LEAF: u8 = 21;
+
+        let ca_key = TestKey::derive(TestCurve::P256, b"issue-388-dn-ca");
+        let leaf_key = TestKey::derive(TestCurve::P256, b"issue-388-dn-leaf");
+
+        let ca_subject_utf8 = testkit::name_of(&[
+            (known::COUNTRY_NAME, testkit::PRINTABLE_STRING, "FI"),
+            (known::COMMON_NAME, testkit::UTF8_STRING, "Reencoded   CA"),
+        ]);
+        let leaf_issuer_printable = testkit::name_of(&[
+            (known::COUNTRY_NAME, testkit::PRINTABLE_STRING, "fi"),
+            (
+                known::COMMON_NAME,
+                testkit::PRINTABLE_STRING,
+                " reencoded ca ",
+            ),
+        ]);
+        assert!(ca_subject_utf8 != leaf_issuer_printable);
+
+        let ca_tbs = {
+            let mut tbs = testkit::tlv(
+                testkit::CONTEXT_0,
+                testkit::tlv(testkit::INTEGER, [testkit::X509_VERSION_3]),
+            );
+            tbs.extend_from_slice(&testkit::positive_integer(&[SERIAL_CA]));
+            tbs.extend_from_slice(&ca_key.algorithm_identifier());
+            tbs.extend_from_slice(&ca_subject_utf8);
+            let mut validity = testkit::utc_time(testkit::day(FIRST_DAY));
+            validity.extend_from_slice(&testkit::utc_time(testkit::day(LAST_DAY)));
+            tbs.extend_from_slice(&testkit::tlv(testkit::SEQUENCE, validity));
+            tbs.extend_from_slice(&ca_subject_utf8);
+            tbs.extend_from_slice(&ca_key.spki());
+            tbs.extend_from_slice(&testkit::tlv(
+                testkit::CONTEXT_3,
+                testkit::tlv(testkit::SEQUENCE, testkit::ca_extensions().concat()),
+            ));
+            testkit::tlv(testkit::SEQUENCE, tbs)
+        };
+        let ca = OwnedCert::from_der(&testkit::signed(&ca_tbs, &ca_key)).expect("valid CA");
+
+        let leaf_tbs = {
+            let mut tbs = testkit::tlv(
+                testkit::CONTEXT_0,
+                testkit::tlv(testkit::INTEGER, [testkit::X509_VERSION_3]),
+            );
+            tbs.extend_from_slice(&testkit::positive_integer(&[SERIAL_LEAF]));
+            tbs.extend_from_slice(&ca_key.algorithm_identifier());
+            tbs.extend_from_slice(&leaf_issuer_printable);
+            let mut validity = testkit::utc_time(testkit::day(FIRST_DAY));
+            validity.extend_from_slice(&testkit::utc_time(testkit::day(LAST_DAY)));
+            tbs.extend_from_slice(&testkit::tlv(testkit::SEQUENCE, validity));
+            tbs.extend_from_slice(&testkit::name("Leaf Subject"));
+            tbs.extend_from_slice(&leaf_key.spki());
+            testkit::tlv(testkit::SEQUENCE, tbs)
+        };
+        let leaf = OwnedCert::from_der(&testkit::signed(&leaf_tbs, &ca_key)).expect("valid leaf");
+
+        let chain = super::ca_chain_for_leaf(&leaf, std::slice::from_ref(&ca));
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].as_der(), ca.as_der());
     }
 
     #[test]
@@ -3091,12 +4608,37 @@ mod tests {
     const RETRIES_PRISTINE: u8 = 5;
     /// Retry count after one refused presentation.
     const RETRIES_ONE_SPENT: u8 = 4;
+    /// Lowest retry count at which an attempt is served with the last try spared.
+    const RETRIES_FLOOR: u8 = 2;
+    /// Highest retry count refused by the retry floor (the last try).
+    const RETRIES_BELOW_FLOOR: u8 = 1;
+    /// Lowest non-zero retry count refused by the retry floor.
+    const RETRIES_LOCKDOWN_IMMINENT: u8 = 1;
     const DECIMAL_DIGIT_RADIX: u8 = 10;
+    /// Universal DER SEQUENCE tag (constructed, X.690 s8.9).
+    const DER_TAG_SEQUENCE: u8 = 0x30;
+    /// Chunk size requested by `read_binary_der_object` for `EF.TokenInfo`.
+    const TOKEN_INFO_READ_CHUNK: u8 = 0xDF;
+    /// Repeated signature checkouts exercised after a settled login.
+    const REPEATED_SIGN_USES: usize = 3;
     /// A synthetic card serial for the login settlement tests.
     const LOGIN_CARD_SERIAL: &str = "CARD-LOGIN-FULL-SERIAL";
 
     fn login_cache() -> super::PinSafetyCache {
         super::PinSafetyCache::new().expect("operating system random source is available")
+    }
+
+    fn held_login_cache() -> super::PinSafetyCache {
+        let mut cache = login_cache();
+        cache
+            .store_pin1(
+                login_serial(),
+                LOGIN_READER_EVENTS,
+                refineid_auth::PinReferenceScheme::Citizen,
+                random_pin(),
+            )
+            .expect("fresh random PIN1 is accepted into the cache");
+        cache
     }
 
     /// The reader's card-event count across a login and its use.
@@ -3138,6 +4680,7 @@ mod tests {
             .checkout_pin1(
                 &login_serial(),
                 LOGIN_READER_EVENTS,
+                refineid_auth::PinReferenceScheme::Citizen,
                 remaining(RETRIES_PRISTINE),
             )
             .expect("the settled value is checked out");
@@ -3150,68 +4693,45 @@ mod tests {
     }
 
     #[test]
-    fn settle_login_holds_an_accepted_pin1_under_a_pristine_counter() {
+    fn settle_login_holds_an_accepted_pin1_for_reuse() {
         let mut cache = login_cache();
         let res = super::settle_login(
             &mut cache,
             login_serial(),
             LOGIN_READER_EVENTS,
+            refineid_auth::PinReferenceScheme::Citizen,
             random_pin(),
-            remaining(RETRIES_PRISTINE),
             super::VerifyOutcome::Ok,
         );
         assert_eq!(res, Ok(()));
         assert!(cache.holds_pin1());
-        use_once(&mut cache);
-        assert!(cache.holds_pin1());
+        for _ in 0..REPEATED_SIGN_USES {
+            use_once(&mut cache);
+            assert!(cache.holds_pin1());
+        }
         assert!(
             cache
                 .checkout_pin1(
                     &login_serial(),
                     LOGIN_READER_EVENTS,
-                    remaining(RETRIES_PRISTINE)
+                    refineid_auth::PinReferenceScheme::Citizen,
+                    remaining(RETRIES_PRISTINE),
                 )
                 .is_some()
         );
     }
 
     #[test]
-    fn settle_login_stages_an_accepted_pin1_under_a_spent_counter() {
-        let mut cache = login_cache();
-        let res = super::settle_login(
-            &mut cache,
-            login_serial(),
-            LOGIN_READER_EVENTS,
-            random_pin(),
-            remaining(RETRIES_ONE_SPENT),
-            super::VerifyOutcome::Ok,
-        );
-        assert_eq!(res, Ok(()));
-        assert!(cache.holds_pin1());
-        use_once(&mut cache);
-        assert!(!cache.holds_pin1());
-        assert!(
-            cache
-                .checkout_pin1(
-                    &login_serial(),
-                    LOGIN_READER_EVENTS,
-                    remaining(RETRIES_PRISTINE)
-                )
-                .is_none()
-        );
-    }
-
-    #[test]
     fn settle_login_remembers_a_refused_pin1() {
-        let mut cache = login_cache();
+        let mut cache = held_login_cache();
         let digits = random_digits();
         let pin = pin_from(&digits);
         let res = super::settle_login(
             &mut cache,
             login_serial(),
             LOGIN_READER_EVENTS,
+            refineid_auth::PinReferenceScheme::Citizen,
             pin_from(&digits),
-            remaining(RETRIES_PRISTINE),
             super::VerifyOutcome::WrongPin {
                 retries_left: retries(RETRIES_ONE_SPENT),
             },
@@ -3222,7 +4742,7 @@ mod tests {
     }
 
     #[test]
-    fn settle_login_maps_locked_and_other() {
+    fn settle_login_maps_locked_and_other_and_clears_held_pin1() {
         for (outcome, expected) in [
             (super::VerifyOutcome::Locked, CKR_PIN_LOCKED),
             (
@@ -3230,17 +4750,1596 @@ mod tests {
                 CKR_DEVICE_ERROR,
             ),
         ] {
-            let mut cache = login_cache();
+            let mut cache = held_login_cache();
             let res = super::settle_login(
                 &mut cache,
                 login_serial(),
                 LOGIN_READER_EVENTS,
+                refineid_auth::PinReferenceScheme::Citizen,
                 random_pin(),
-                remaining(RETRIES_PRISTINE),
                 outcome,
             );
             assert_eq!(res, Err(expected));
             assert!(!cache.holds_pin1());
         }
+    }
+
+    fn apdu_response(body: &[u8], sw: StatusWord) -> refineid_apdu::ResponseApdu {
+        let [sw1, sw2] = sw.as_u16().to_be_bytes();
+        refineid_apdu::ResponseApdu {
+            body: body.to_vec(),
+            sw1,
+            sw2,
+        }
+    }
+
+    fn select_pkcs15_wire() -> Vec<u8> {
+        let aid = refineid_apdu::Aid::from_slice(refineid_pkcs15::PKCS15_AID)
+            .expect("published PKCS#15 AID length is valid");
+        refineid_apdu::iso7816::SelectByAidNoFci { aid }
+            .into_apdu()
+            .as_bytes()
+            .to_vec()
+    }
+
+    fn select_token_info_wire() -> Vec<u8> {
+        refineid_apdu::iso7816::SelectEfNoFci {
+            fid: refineid_pkcs15::EF_TOKEN_INFO_FID,
+        }
+        .into_apdu()
+        .as_bytes()
+        .to_vec()
+    }
+
+    fn read_token_info_wire() -> Vec<u8> {
+        let offset = refineid_apdu::iso7816::DirectOffset15::try_new(0)
+            .expect("zero offset fits DirectOffset15");
+        refineid_apdu::iso7816::ReadBinary {
+            class: refineid_apdu::ApduClass::Plain,
+            offset: refineid_apdu::iso7816::ReadBinaryOffset::Direct(offset),
+            le: TOKEN_INFO_READ_CHUNK,
+        }
+        .into_apdu()
+        .as_bytes()
+        .to_vec()
+    }
+
+    fn pin1_probe_wire() -> Vec<u8> {
+        refineid_apdu::CommandApdu::case_1(refineid_apdu::CommandHeader {
+            class: refineid_apdu::ApduClass::Plain,
+            instruction: refineid_auth::verify::VERIFY_INS,
+            p1: refineid_auth::verify::VERIFY_P1,
+            p2: refineid_auth::PIN1_REFERENCE,
+        })
+        .as_bytes()
+        .to_vec()
+    }
+
+    fn token_info_der_fixture() -> Vec<u8> {
+        let version = der_integer(&[1]);
+        let serial = der_octet_string(LOGIN_CARD_SERIAL.as_bytes());
+        let content_len = version.len().saturating_add(serial.len());
+        let mut out = Vec::with_capacity(content_len.saturating_add(2));
+        out.push(DER_TAG_SEQUENCE);
+        super::push_der_len(&mut out, content_len);
+        out.extend_from_slice(&version);
+        out.extend_from_slice(&serial);
+        out
+    }
+
+    struct ScriptedLoginCard {
+        plain_steps: Vec<(Vec<u8>, Result<refineid_apdu::ResponseApdu, String>)>,
+        cursor: usize,
+        credential_outcome: Option<Result<StatusWord, String>>,
+        credentials_sent: usize,
+        last_credential_wire: Option<Vec<u8>>,
+        on_credential: Option<Box<dyn FnMut()>>,
+    }
+
+    impl ScriptedLoginCard {
+        fn new(
+            plain_steps: Vec<(Vec<u8>, Result<refineid_apdu::ResponseApdu, String>)>,
+            credential_outcome: Option<Result<StatusWord, String>>,
+        ) -> Self {
+            Self {
+                plain_steps,
+                cursor: 0,
+                credential_outcome,
+                credentials_sent: 0,
+                last_credential_wire: None,
+                on_credential: None,
+            }
+        }
+
+        fn with_credential_hook(mut self, hook: impl FnMut() + 'static) -> Self {
+            self.on_credential = Some(Box::new(hook));
+            self
+        }
+
+        fn assert_drained(&self) {
+            assert_eq!(
+                self.cursor,
+                self.plain_steps.len(),
+                "all scripted plain commands must be consumed"
+            );
+        }
+    }
+
+    impl super::CardTransport for ScriptedLoginCard {
+        type Error = String;
+
+        fn transmit(
+            &mut self,
+            command: &refineid_apdu::CommandApdu,
+        ) -> Result<refineid_apdu::TransportOutcome, Self::Error> {
+            let (expected, scripted) = self
+                .plain_steps
+                .get(self.cursor)
+                .ok_or_else(|| format!("plain script exhausted at step {}", self.cursor))?;
+            assert_eq!(
+                expected,
+                command.as_bytes(),
+                // codeql[rust/cleartext-logging]: Unit-test assertion on a non-credential plain APDU.
+                "unexpected plain APDU at step {}",
+                self.cursor
+            );
+            self.cursor += 1;
+            let reply = scripted.clone()?;
+            Ok(refineid_apdu::TransportOutcome::Response(reply))
+        }
+
+        fn transmit_credential(
+            &mut self,
+            command: refineid_apdu::CredentialCommand,
+        ) -> Result<refineid_apdu::TransportOutcome, Self::Error> {
+            self.credentials_sent += 1;
+            command.expose_wire(|wire| {
+                self.last_credential_wire = Some(wire.to_vec());
+            });
+            if let Some(hook) = &mut self.on_credential {
+                hook();
+            }
+            let outcome = self
+                .credential_outcome
+                .take()
+                .ok_or_else(|| "unexpected credential command".to_owned())??;
+            Ok(refineid_apdu::TransportOutcome::Response(apdu_response(
+                &[],
+                outcome,
+            )))
+        }
+    }
+
+    fn probe_only_steps(
+        probe_reply: Result<refineid_apdu::ResponseApdu, String>,
+    ) -> Vec<(Vec<u8>, Result<refineid_apdu::ResponseApdu, String>)> {
+        vec![
+            (
+                select_pkcs15_wire(),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (pin1_probe_wire(), probe_reply),
+        ]
+    }
+
+    fn pre_verify_steps_with_probe(
+        probe_reply: Result<refineid_apdu::ResponseApdu, String>,
+    ) -> Vec<(Vec<u8>, Result<refineid_apdu::ResponseApdu, String>)> {
+        let token_info = token_info_der_fixture();
+        vec![
+            (
+                select_pkcs15_wire(),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (pin1_probe_wire(), probe_reply),
+            (
+                select_pkcs15_wire(),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                select_token_info_wire(),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                read_token_info_wire(),
+                Ok(apdu_response(&token_info, StatusWord::Success)),
+            ),
+        ]
+    }
+
+    #[test]
+    fn run_card_login_holds_accepted_pin1_across_allowed_pre_verify_states() {
+        for pre_verify_sw in [
+            StatusWord::PinIncorrect {
+                retries: retries(RETRIES_PRISTINE),
+            },
+            StatusWord::Success,
+            StatusWord::PinIncorrect {
+                retries: retries(RETRIES_ONE_SPENT),
+            },
+            StatusWord::PinIncorrect {
+                retries: retries(RETRIES_FLOOR),
+            },
+        ] {
+            let mut steps = pre_verify_steps_with_probe(Ok(apdu_response(&[], pre_verify_sw)));
+            steps.push((pin1_probe_wire(), Ok(apdu_response(&[], pre_verify_sw))));
+            let mut card = ScriptedLoginCard::new(steps, Some(Ok(StatusWord::Success)));
+            let pin_cache = std::sync::Arc::new(std::sync::Mutex::new(login_cache()));
+
+            let res = super::run_card_login(
+                &mut card,
+                || Ok(LOGIN_READER_EVENTS),
+                &pin_cache,
+                random_pin(),
+            );
+            assert_eq!(res, Ok(()));
+            card.assert_drained();
+            assert_eq!(card.credentials_sent, 1);
+
+            let mut cache = pin_cache.lock().expect("cache mutex is unpoisoned");
+            assert!(cache.holds_pin1());
+            for _ in 0..REPEATED_SIGN_USES {
+                use_once(&mut cache);
+                assert!(
+                    cache.holds_pin1(),
+                    "card-confirmed login must hold PIN1 for reuse without a one-use bridge"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn run_card_login_clears_held_pin1_when_card_events_read_fails() {
+        let steps = pre_verify_steps_with_probe(Ok(apdu_response(
+            &[],
+            StatusWord::PinIncorrect {
+                retries: retries(RETRIES_PRISTINE),
+            },
+        )));
+        let mut card = ScriptedLoginCard::new(steps, None);
+        let pin_cache = std::sync::Arc::new(std::sync::Mutex::new(held_login_cache()));
+
+        let res = super::run_card_login(
+            &mut card,
+            || Err(CKR_DEVICE_ERROR),
+            &pin_cache,
+            random_pin(),
+        );
+        assert_eq!(res, Err(CKR_DEVICE_ERROR));
+        card.assert_drained();
+        assert_eq!(card.credentials_sent, 0);
+        assert!(
+            !pin_cache
+                .lock()
+                .expect("cache mutex is unpoisoned")
+                .holds_pin1()
+        );
+    }
+
+    #[test]
+    fn run_card_login_clears_held_pin1_on_pre_verify_and_verify_failures() {
+        let select_failed = vec![(
+            select_pkcs15_wire(),
+            Ok(apdu_response(&[], StatusWord::FileNotFound)),
+        )];
+        let token_info_failed = vec![
+            (
+                select_pkcs15_wire(),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                pin1_probe_wire(),
+                Ok(apdu_response(
+                    &[],
+                    StatusWord::PinIncorrect {
+                        retries: retries(RETRIES_PRISTINE),
+                    },
+                )),
+            ),
+            (
+                select_pkcs15_wire(),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                select_token_info_wire(),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                read_token_info_wire(),
+                Ok(apdu_response(&[], StatusWord::FileNotFound)),
+            ),
+        ];
+        let probe_transport_failed = probe_only_steps(Err("probe fault".to_owned()));
+        let floor_one_left = probe_only_steps(Ok(apdu_response(
+            &[],
+            StatusWord::PinIncorrect {
+                retries: retries(RETRIES_LOCKDOWN_IMMINENT),
+            },
+        )));
+        let floor_unreadable =
+            probe_only_steps(Ok(apdu_response(&[], StatusWord::AuthenticationFailed)));
+        let mut verify_probe_floor_failed = pre_verify_steps_with_probe(Ok(apdu_response(
+            &[],
+            StatusWord::PinIncorrect {
+                retries: retries(RETRIES_FLOOR),
+            },
+        )));
+        verify_probe_floor_failed.push((
+            pin1_probe_wire(),
+            Ok(apdu_response(
+                &[],
+                StatusWord::PinIncorrect {
+                    retries: retries(RETRIES_BELOW_FLOOR),
+                },
+            )),
+        ));
+        let mut verify_transport_failed = pre_verify_steps_with_probe(Ok(apdu_response(
+            &[],
+            StatusWord::PinIncorrect {
+                retries: retries(RETRIES_PRISTINE),
+            },
+        )));
+        verify_transport_failed.push((
+            pin1_probe_wire(),
+            Ok(apdu_response(
+                &[],
+                StatusWord::PinIncorrect {
+                    retries: retries(RETRIES_PRISTINE),
+                },
+            )),
+        ));
+
+        for (steps, credential_outcome, expected_rv, expected_credentials) in [
+            (select_failed, None, CKR_DEVICE_ERROR, 0),
+            (token_info_failed, None, CKR_DEVICE_ERROR, 0),
+            (probe_transport_failed, None, CKR_DEVICE_ERROR, 0),
+            (floor_one_left, None, CKR_PIN_LOCKED, 0),
+            (floor_unreadable, None, CKR_DEVICE_ERROR, 0),
+            (verify_probe_floor_failed, None, CKR_PIN_LOCKED, 0),
+            (
+                verify_transport_failed,
+                Some(Err("verify fault".to_owned())),
+                CKR_DEVICE_ERROR,
+                1,
+            ),
+        ] {
+            let mut card = ScriptedLoginCard::new(steps, credential_outcome);
+            let pin_cache = std::sync::Arc::new(std::sync::Mutex::new(held_login_cache()));
+            let res = super::run_card_login(
+                &mut card,
+                || Ok(LOGIN_READER_EVENTS),
+                &pin_cache,
+                random_pin(),
+            );
+            assert_eq!(res, Err(expected_rv));
+            card.assert_drained();
+            assert_eq!(card.credentials_sent, expected_credentials);
+            assert!(
+                !pin_cache
+                    .lock()
+                    .expect("cache mutex is unpoisoned")
+                    .holds_pin1()
+            );
+        }
+    }
+
+    #[test]
+    fn run_card_login_destroys_prior_held_pin1_before_verify_under_spent_counter() {
+        for (pre_verify_sw, verify_sw, expected_res, expected_held_after) in [
+            (
+                StatusWord::PinIncorrect {
+                    retries: retries(RETRIES_ONE_SPENT),
+                },
+                StatusWord::Success,
+                Ok(()),
+                true,
+            ),
+            (
+                StatusWord::PinIncorrect {
+                    retries: retries(RETRIES_FLOOR),
+                },
+                StatusWord::Success,
+                Ok(()),
+                true,
+            ),
+            (
+                StatusWord::AuthenticationBlocked,
+                StatusWord::AuthenticationBlocked,
+                Err(CKR_PIN_LOCKED),
+                false,
+            ),
+        ] {
+            let mut steps = pre_verify_steps_with_probe(Ok(apdu_response(&[], pre_verify_sw)));
+            steps.push((pin1_probe_wire(), Ok(apdu_response(&[], pre_verify_sw))));
+            let pin_cache = std::sync::Arc::new(std::sync::Mutex::new(held_login_cache()));
+            let cache_in_flight = std::sync::Arc::clone(&pin_cache);
+            let saw_cleared_in_flight =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let recorded_flag = std::sync::Arc::clone(&saw_cleared_in_flight);
+            let mut card = ScriptedLoginCard::new(steps, Some(Ok(verify_sw))).with_credential_hook(
+                move || {
+                    let held = cache_in_flight
+                        .lock()
+                        .expect("cache mutex is unpoisoned")
+                        .holds_pin1();
+                    recorded_flag.store(!held, std::sync::atomic::Ordering::SeqCst);
+                },
+            );
+
+            let res = super::run_card_login(
+                &mut card,
+                || Ok(LOGIN_READER_EVENTS),
+                &pin_cache,
+                random_pin(),
+            );
+            assert_eq!(res, expected_res);
+            card.assert_drained();
+            assert_eq!(card.credentials_sent, 1);
+            assert!(
+                saw_cleared_in_flight.load(std::sync::atomic::Ordering::SeqCst),
+                "disqualifying pre-VERIFY probe must clear prior held PIN1 before VERIFY runs"
+            );
+            assert_eq!(
+                pin_cache
+                    .lock()
+                    .expect("cache mutex is unpoisoned")
+                    .holds_pin1(),
+                expected_held_after
+            );
+        }
+    }
+
+    #[test]
+    fn session_open_failures_clear_held_pin1_across_sign_and_login() {
+        let digest = refineid_digest::Sha256::of(b"sign input when reader open fails");
+        let sign_cache = std::sync::Arc::new(std::sync::Mutex::new(held_login_cache()));
+        let sign_res = super::card_sign(
+            &impersonating_local_kind(),
+            &sign_cache,
+            crate::sign::Mechanism::Ecdsa,
+            digest.as_bytes(),
+        );
+        assert_eq!(sign_res, Err(CKR_DEVICE_ERROR));
+        assert!(
+            !sign_cache
+                .lock()
+                .expect("cache mutex is unpoisoned")
+                .holds_pin1()
+        );
+
+        let login_cache_arc = std::sync::Arc::new(std::sync::Mutex::new(held_login_cache()));
+        let login_res =
+            super::card_login(&impersonating_local_kind(), &login_cache_arc, random_pin());
+        assert_eq!(login_res, Err(CKR_DEVICE_ERROR));
+        assert!(
+            !login_cache_arc
+                .lock()
+                .expect("cache mutex is unpoisoned")
+                .holds_pin1()
+        );
+    }
+
+    #[test]
+    fn run_card_sign_clears_held_pin1_on_disqualifying_or_failed_probes() {
+        let digest = refineid_digest::Sha256::of(b"sign input under disqualifying probe");
+
+        for (steps, read_events_res, expected_rv) in [
+            (
+                vec![(
+                    select_pkcs15_wire(),
+                    Ok(apdu_response(&[], StatusWord::FileNotFound)),
+                )],
+                Ok(LOGIN_READER_EVENTS),
+                CKR_DEVICE_ERROR,
+            ),
+            (
+                probe_only_steps(Err("probe fault".to_owned())),
+                Ok(LOGIN_READER_EVENTS),
+                CKR_DEVICE_ERROR,
+            ),
+            (
+                pre_verify_steps_with_probe(Ok(apdu_response(
+                    &[],
+                    StatusWord::PinIncorrect {
+                        retries: retries(RETRIES_PRISTINE),
+                    },
+                ))),
+                Err(CKR_DEVICE_ERROR),
+                CKR_DEVICE_ERROR,
+            ),
+            (
+                pre_verify_steps_with_probe(Ok(apdu_response(
+                    &[],
+                    StatusWord::PinIncorrect {
+                        retries: retries(RETRIES_ONE_SPENT),
+                    },
+                ))),
+                Ok(LOGIN_READER_EVENTS),
+                crate::ck::CKR_USER_NOT_LOGGED_IN,
+            ),
+            (
+                pre_verify_steps_with_probe(Ok(apdu_response(
+                    &[],
+                    StatusWord::PinIncorrect {
+                        retries: retries(RETRIES_FLOOR),
+                    },
+                ))),
+                Ok(LOGIN_READER_EVENTS),
+                crate::ck::CKR_USER_NOT_LOGGED_IN,
+            ),
+            (
+                probe_only_steps(Ok(apdu_response(
+                    &[],
+                    StatusWord::PinIncorrect {
+                        retries: retries(RETRIES_BELOW_FLOOR),
+                    },
+                ))),
+                Ok(LOGIN_READER_EVENTS),
+                CKR_PIN_LOCKED,
+            ),
+            (
+                pre_verify_steps_with_probe(Ok(apdu_response(
+                    &[],
+                    StatusWord::AuthenticationBlocked,
+                ))),
+                Ok(LOGIN_READER_EVENTS),
+                CKR_PIN_LOCKED,
+            ),
+            (
+                probe_only_steps(Ok(apdu_response(&[], StatusWord::AuthenticationFailed))),
+                Ok(LOGIN_READER_EVENTS),
+                CKR_DEVICE_ERROR,
+            ),
+        ] {
+            let mut card = ScriptedLoginCard::new(steps, None);
+            let pin_cache = std::sync::Arc::new(std::sync::Mutex::new(held_login_cache()));
+            let request =
+                crate::sign::CardSignInput::parse(crate::sign::Mechanism::Ecdsa, digest.as_bytes())
+                    .expect("non-degenerate SHA-256 ECDSA digest parses");
+            let res = super::run_card_sign(&mut card, || read_events_res, &pin_cache, request);
+            assert_eq!(res, Err(expected_rv));
+            card.assert_drained();
+            assert_eq!(card.credentials_sent, 0);
+            assert!(
+                !pin_cache
+                    .lock()
+                    .expect("cache mutex is unpoisoned")
+                    .holds_pin1()
+            );
+        }
+    }
+
+    #[test]
+    fn run_card_sign_settles_accepted_wrong_locked_and_floor_outcomes() {
+        const SIGNATURE_FILL: u8 = 0x5A;
+        let digest = refineid_digest::Sha384::of(b"ecdsa p384 sign settlement test");
+        let signature = vec![SIGNATURE_FILL; super::ECDSA_P384_SIGNATURE_BYTES];
+        let mse_wire = refineid_sign::commands::MseSet {
+            alg_ref: refineid_sign::commands::SignatureAlgRef::SHA384_ECDSA,
+            key_ref: refineid_sign::KeyRef::Auth
+                .reference(refineid_sign::SignScheme::Citizen)
+                .expect("citizen auth key has a reference"),
+        }
+        .into_apdu()
+        .expect("MSE:Set encodes")
+        .as_bytes()
+        .to_vec();
+        let hash_wire = refineid_sign::commands::PsoHashExternal {
+            hash: refineid_sign::commands::ExternalHashValue::Sha384(*digest.as_bytes()),
+        }
+        .into_apdu()
+        .expect("PSO:HASH encodes")
+        .as_bytes()
+        .to_vec();
+        let cds_le = refineid_sign::commands::expected_length_le(super::ECDSA_P384_SIGNATURE_BYTES);
+        let cds_wire = refineid_sign::commands::PsoComputeDigitalSignature
+            .into_apdu(cds_le)
+            .as_bytes()
+            .to_vec();
+
+        let sign_cache = std::sync::Arc::new(std::sync::Mutex::new(held_login_cache()));
+        for _ in 0..REPEATED_SIGN_USES {
+            let mut steps = pre_verify_steps_with_probe(Ok(apdu_response(
+                &[],
+                StatusWord::PinIncorrect {
+                    retries: retries(RETRIES_PRISTINE),
+                },
+            )));
+            steps.push((
+                pin1_probe_wire(),
+                Ok(apdu_response(
+                    &[],
+                    StatusWord::PinIncorrect {
+                        retries: retries(RETRIES_PRISTINE),
+                    },
+                )),
+            ));
+            steps.push((
+                mse_wire.clone(),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ));
+            steps.push((
+                hash_wire.clone(),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ));
+            steps.push((
+                cds_wire.clone(),
+                Ok(apdu_response(&signature, StatusWord::Success)),
+            ));
+            let mut card = ScriptedLoginCard::new(steps, Some(Ok(StatusWord::Success)));
+            let request =
+                crate::sign::CardSignInput::parse(crate::sign::Mechanism::Ecdsa, digest.as_bytes())
+                    .expect("SHA-384 ECDSA digest parses");
+            let res =
+                super::run_card_sign(&mut card, || Ok(LOGIN_READER_EVENTS), &sign_cache, request);
+            assert_eq!(res, Ok(signature.clone()));
+            card.assert_drained();
+            assert_eq!(card.credentials_sent, 1);
+            assert!(
+                sign_cache
+                    .lock()
+                    .expect("cache mutex is unpoisoned")
+                    .holds_pin1()
+            );
+        }
+
+        let wrong_digits = random_digits();
+        let mut wrong_cache_inner = login_cache();
+        wrong_cache_inner
+            .store_pin1(
+                login_serial(),
+                LOGIN_READER_EVENTS,
+                refineid_auth::PinReferenceScheme::Citizen,
+                pin_from(&wrong_digits),
+            )
+            .expect("fresh random PIN1 stores cleanly");
+        let wrong_cache = std::sync::Arc::new(std::sync::Mutex::new(wrong_cache_inner));
+        let mut wrong_steps = pre_verify_steps_with_probe(Ok(apdu_response(
+            &[],
+            StatusWord::PinIncorrect {
+                retries: retries(RETRIES_PRISTINE),
+            },
+        )));
+        wrong_steps.push((
+            pin1_probe_wire(),
+            Ok(apdu_response(
+                &[],
+                StatusWord::PinIncorrect {
+                    retries: retries(RETRIES_PRISTINE),
+                },
+            )),
+        ));
+        let mut wrong_card = ScriptedLoginCard::new(
+            wrong_steps,
+            Some(Ok(StatusWord::PinIncorrect {
+                retries: retries(RETRIES_ONE_SPENT),
+            })),
+        );
+        let wrong_req =
+            crate::sign::CardSignInput::parse(crate::sign::Mechanism::Ecdsa, digest.as_bytes())
+                .expect("SHA-384 ECDSA digest parses");
+        assert_eq!(
+            super::run_card_sign(
+                &mut wrong_card,
+                || Ok(LOGIN_READER_EVENTS),
+                &wrong_cache,
+                wrong_req
+            ),
+            Err(crate::ck::CKR_PIN_INCORRECT)
+        );
+        wrong_card.assert_drained();
+        let wrong_guard = wrong_cache.lock().expect("cache mutex is unpoisoned");
+        assert!(!wrong_guard.holds_pin1());
+        assert!(wrong_guard.is_rejected(&login_serial(), &pin_from(&wrong_digits)));
+        drop(wrong_guard);
+
+        for (second_probe_sw, cred_outcome, expected_rv, expected_creds) in [
+            (
+                StatusWord::PinIncorrect {
+                    retries: retries(RETRIES_PRISTINE),
+                },
+                Some(Ok(StatusWord::AuthenticationBlocked)),
+                CKR_PIN_LOCKED,
+                1,
+            ),
+            (
+                StatusWord::PinIncorrect {
+                    retries: retries(RETRIES_BELOW_FLOOR),
+                },
+                None,
+                CKR_PIN_LOCKED,
+                0,
+            ),
+        ] {
+            let mut steps = pre_verify_steps_with_probe(Ok(apdu_response(
+                &[],
+                StatusWord::PinIncorrect {
+                    retries: retries(RETRIES_PRISTINE),
+                },
+            )));
+            steps.push((pin1_probe_wire(), Ok(apdu_response(&[], second_probe_sw))));
+            let mut card = ScriptedLoginCard::new(steps, cred_outcome);
+            let cache = std::sync::Arc::new(std::sync::Mutex::new(held_login_cache()));
+            let req =
+                crate::sign::CardSignInput::parse(crate::sign::Mechanism::Ecdsa, digest.as_bytes())
+                    .expect("SHA-384 ECDSA digest parses");
+            assert_eq!(
+                super::run_card_sign(&mut card, || Ok(LOGIN_READER_EVENTS), &cache, req),
+                Err(expected_rv)
+            );
+            card.assert_drained();
+            assert_eq!(card.credentials_sent, expected_creds);
+            assert!(
+                !cache
+                    .lock()
+                    .expect("cache mutex is unpoisoned")
+                    .holds_pin1()
+            );
+        }
+    }
+
+    #[test]
+    fn clear_positive_destroys_held_pin1_through_a_poisoned_mutex() {
+        let pin_cache = std::sync::Arc::new(std::sync::Mutex::new(held_login_cache()));
+        let poison_ref = std::sync::Arc::clone(&pin_cache);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = poison_ref.lock().expect("cache mutex starts unpoisoned");
+            panic!("poison cache mutex");
+        }));
+        assert!(pin_cache.is_poisoned());
+        super::clear_positive(&pin_cache);
+        let recovered = pin_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!recovered.holds_pin1());
+    }
+
+    fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(value.len().saturating_add(4));
+        out.push(tag);
+        super::push_der_len(&mut out, value.len());
+        out.extend_from_slice(value);
+        out
+    }
+
+    fn build_aod_record(
+        auth_id: u8,
+        pin_ref: u8,
+        min_len: u8,
+        stored_len: u8,
+        max_len: u8,
+        pad: Option<u8>,
+    ) -> Vec<u8> {
+        let mut attrs = Vec::new();
+        // pwdFlags BIT STRING: needs-padding (bit 5 = 0x04 in octet 0, 2 unused bits)
+        attrs.extend_from_slice(&[0x03, 0x02, 0x02, 0x04]);
+        // pwdType ENUMERATED ascii-numeric (1)
+        attrs.extend_from_slice(&[0x0A, 0x01, 0x01]);
+        // minLength, storedLength, maxLength
+        attrs.extend_from_slice(&[0x02, 0x01, min_len]);
+        attrs.extend_from_slice(&[0x02, 0x01, stored_len]);
+        attrs.extend_from_slice(&[0x02, 0x01, max_len]);
+        // [0] IMPLICIT INTEGER pwdReference (unsigned DER integer)
+        if pin_ref >= 0x80 {
+            attrs.extend_from_slice(&[0x80, 0x02, 0x00, pin_ref]);
+        } else {
+            attrs.extend_from_slice(&[0x80, 0x01, pin_ref]);
+        }
+        // padChar
+        if let Some(pad_byte) = pad {
+            attrs.extend_from_slice(&[0x04, 0x01, pad_byte]);
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(&der_tlv(0x30, &der_tlv(0x0C, b"PIN1")));
+        body.extend_from_slice(&der_tlv(0x30, &der_tlv(0x04, &[auth_id])));
+        body.extend_from_slice(&der_tlv(0xA1, &der_tlv(0x30, &attrs)));
+        der_tlv(0x30, &body)
+    }
+
+    fn select_aid_wire(aid: &[u8]) -> Vec<u8> {
+        refineid_apdu::iso7816::SelectByAidNoFci {
+            aid: refineid_apdu::Aid::from_slice(aid).expect("valid AID"),
+        }
+        .into_apdu()
+        .as_bytes()
+        .to_vec()
+    }
+
+    fn select_mf_wire() -> Vec<u8> {
+        refineid_apdu::iso7816::SelectFile {
+            class: refineid_apdu::ApduClass::Plain,
+            target: refineid_apdu::iso7816::SelectFileTarget::AnyByFileId(Some(
+                refineid_apdu::FileId::MF,
+            )),
+            response_mode: refineid_apdu::iso7816::SelectFileResponseMode::None,
+        }
+        .into_apdu()
+        .as_bytes()
+        .to_vec()
+    }
+
+    fn select_any_fid_wire(fid: refineid_apdu::FileId) -> Vec<u8> {
+        refineid_apdu::iso7816::SelectFile {
+            class: refineid_apdu::ApduClass::Plain,
+            target: refineid_apdu::iso7816::SelectFileTarget::AnyByFileId(Some(fid)),
+            response_mode: refineid_apdu::iso7816::SelectFileResponseMode::None,
+        }
+        .into_apdu()
+        .as_bytes()
+        .to_vec()
+    }
+
+    /// Build a [`super::DirectoryAuthProfile`] purely through the
+    /// ISO/IEC 7816-15 parsers (`ObjectDirectory::of`,
+    /// `PrivateKeyDirectory::of`, `AuthenticationObjects::parse`),
+    /// honoring the border invariant that no raw constructors exist.
+    fn parsed_directory_profile(
+        aid: &[u8],
+        aod_fid: refineid_apdu::FileId,
+        key_ref: u8,
+        auth_id: u8,
+        aod_bytes: &[u8],
+        pin_ref: u8,
+    ) -> super::DirectoryAuthProfile {
+        let mut odf_raw_path = Vec::new();
+        odf_raw_path.extend_from_slice(refineid_apdu::FileId::MF.as_bytes());
+        odf_raw_path.extend_from_slice(aod_fid.as_bytes());
+        let odf_bytes = der_tlv(0xA8, &der_tlv(0x30, &der_tlv(0x04, &odf_raw_path)));
+        let refineid_pkcs15::ObjectDirectoryRead::Parsed(odf) =
+            refineid_pkcs15::ObjectDirectory::of(refineid_pkcs15::FileContent::from_read(
+                odf_bytes,
+                refineid_pkcs15::FileEnd::Confirmed,
+            ))
+        else {
+            panic!("synthetic EF.ODF parses");
+        };
+        let aod_path = odf
+            .plain_file_paths(refineid_pkcs15::ObjectClass::AuthObjects)
+            .expect("EF.AOD path present")[0]
+            .clone();
+
+        let mut prkdf_coa = Vec::new();
+        prkdf_coa.extend_from_slice(&der_tlv(0x0C, b"Auth Key"));
+        prkdf_coa.extend_from_slice(&der_tlv(0x04, &[auth_id]));
+        let mut prkdf_cka = Vec::new();
+        prkdf_cka.extend_from_slice(&der_tlv(0x04, &[0x01]));
+        prkdf_cka.extend_from_slice(&[0x03, 0x02, 0x05, 0x20]);
+        prkdf_cka.extend_from_slice(&[0x02, 0x01, key_ref]);
+        let mut prkdf_body = Vec::new();
+        prkdf_body.extend_from_slice(&der_tlv(0x30, &prkdf_coa));
+        prkdf_body.extend_from_slice(&der_tlv(0x30, &prkdf_cka));
+        prkdf_body.extend_from_slice(&der_tlv(
+            0xA1,
+            &der_tlv(0x30, &der_tlv(0x30, &der_tlv(0x04, &[]))),
+        ));
+        let prkdf_bytes = der_tlv(0xA0, &prkdf_body);
+        let refineid_pkcs15::PrivateKeyDirectoryRead::Parsed(prkdf) =
+            refineid_pkcs15::PrivateKeyDirectory::of(refineid_pkcs15::FileContent::from_read(
+                prkdf_bytes,
+                refineid_pkcs15::FileEnd::Confirmed,
+            ))
+        else {
+            panic!("synthetic EF.PrKDF parses");
+        };
+        let key_entry = &prkdf.entries()[0];
+        let parsed_key_ref = key_entry.key_reference().expect("key reference present");
+        let parsed_auth_id = key_entry.auth_id().expect("authId present").clone();
+
+        let parsed_aod = refineid_pkcs15::AuthenticationObjects::parse(aod_bytes)
+            .expect("synthetic EF.AOD parses");
+        let pin1_params = refineid_auth::CardPinParameters::from_aod(
+            refineid_auth::PinReferenceScheme::Estonian,
+            parsed_aod
+                .unique_by_reference(pin_ref)
+                .expect("PIN1 object present"),
+        )
+        .expect("synthetic EF.AOD parameters valid");
+
+        super::DirectoryAuthProfile::new(
+            refineid_apdu::Aid::from_slice(aid).expect("valid AID"),
+            parsed_key_ref,
+            aod_path,
+            parsed_auth_id,
+            pin1_params,
+        )
+    }
+
+    fn select_ef_wire(fid: refineid_apdu::FileId) -> Vec<u8> {
+        refineid_apdu::iso7816::SelectEfNoFci { fid }
+            .into_apdu()
+            .as_bytes()
+            .to_vec()
+    }
+
+    fn select_abs_path_no_fci_wire(fids: &[refineid_apdu::FileId]) -> Vec<u8> {
+        let path = refineid_apdu::iso7816::AbsolutePath::new(fids.to_vec()).expect("valid path");
+        refineid_apdu::iso7816::SelectFile {
+            class: refineid_apdu::ApduClass::Plain,
+            target: refineid_apdu::iso7816::SelectFileTarget::AbsolutePath(path),
+            response_mode: refineid_apdu::iso7816::SelectFileResponseMode::None,
+        }
+        .into_apdu()
+        .as_bytes()
+        .to_vec()
+    }
+
+    fn read_binary_wire(offset: u16) -> Vec<u8> {
+        let direct = refineid_apdu::iso7816::DirectOffset15::try_new(offset).expect("valid offset");
+        refineid_apdu::iso7816::ReadBinary {
+            class: refineid_apdu::ApduClass::Plain,
+            offset: refineid_apdu::iso7816::ReadBinaryOffset::Direct(direct),
+            le: TOKEN_INFO_READ_CHUNK,
+        }
+        .into_apdu()
+        .as_bytes()
+        .to_vec()
+    }
+
+    fn probe_ref_wire(reference: u8) -> Vec<u8> {
+        refineid_apdu::CommandApdu::case_1(refineid_apdu::CommandHeader {
+            class: refineid_apdu::ApduClass::Plain,
+            instruction: refineid_auth::verify::VERIFY_INS,
+            p1: refineid_auth::verify::VERIFY_P1,
+            p2: reference,
+        })
+        .as_bytes()
+        .to_vec()
+    }
+
+    #[test]
+    fn directory_discovery_login_and_sign_honor_custom_aid_path_key_ref_and_aod_parameters() {
+        const CUSTOM_AID: &[u8] = &[0xD2, 0x33, 0x00, 0x00, 0x00, 0x45, 0x45, 0x32];
+        const CUSTOM_CERT_DF: refineid_apdu::FileId = refineid_apdu::FileId::from_u16(0xDF22);
+        const CUSTOM_CERT_EF: refineid_apdu::FileId = refineid_apdu::FileId::from_u16(0x4411);
+        const CUSTOM_CDF_EF: refineid_apdu::FileId = refineid_apdu::FileId::from_u16(0x5201);
+        const CUSTOM_PRKDF_EF: refineid_apdu::FileId = refineid_apdu::FileId::from_u16(0x5202);
+        const CUSTOM_AOD_EF: refineid_apdu::FileId = refineid_apdu::FileId::from_u16(0x5203);
+        const CUSTOM_KEY_REF: u8 = 0x03;
+        const CUSTOM_PIN1_REF: u8 = 0x84;
+        const CUSTOM_MIN: u8 = 5;
+        const CUSTOM_STORED: u8 = 8;
+        const CUSTOM_MAX: u8 = 8;
+        const CUSTOM_PAD: u8 = 0xFF;
+        const SIGNATURE_FILL: u8 = 0x5A;
+        const AUTH_CERT_DER: &[u8] =
+            include_bytes!("../test-certs/fineid-intermediate-01-citizen-g4e.der");
+
+        // Build synthetic EF.DIR -> EF.ODF -> EF.CDF / EF.PrKDF / EF.AOD.
+        let mut dir_entry_body = Vec::new();
+        dir_entry_body.extend_from_slice(&der_tlv(0x4F, CUSTOM_AID));
+        dir_entry_body.extend_from_slice(&der_tlv(
+            0x50,
+            refineid_pkcs15::ESTONIAN_EID_APPLICATION_LABEL.as_bytes(),
+        ));
+        let ef_dir = der_tlv(0x61, &dir_entry_body);
+
+        let odf_entry = |tag: u8, path: &[u8]| der_tlv(tag, &der_tlv(0x30, &der_tlv(0x04, path)));
+        let mut ef_odf = Vec::new();
+        ef_odf.extend_from_slice(&odf_entry(0xA0, &[0x3F, 0x00, 0x52, 0x02]));
+        ef_odf.extend_from_slice(&odf_entry(0xA4, &[0x3F, 0x00, 0x52, 0x01]));
+        ef_odf.extend_from_slice(&odf_entry(0xA8, &[0x3F, 0x00, 0x52, 0x03]));
+
+        // EF.CDF: single X.509 cert entry with id=[0x01], path=3F00/DF22/4411.
+        let mut cdf_body = Vec::new();
+        cdf_body.extend_from_slice(&der_tlv(0x30, &der_tlv(0x0C, b"Auth Cert")));
+        cdf_body.extend_from_slice(&der_tlv(0x30, &der_tlv(0x04, &[0x01])));
+        let cert_type_attrs = der_tlv(
+            0x30,
+            &der_tlv(0x30, &der_tlv(0x04, &[0x3F, 0x00, 0xDF, 0x22, 0x44, 0x11])),
+        );
+        cdf_body.extend_from_slice(&der_tlv(0xA1, &cert_type_attrs));
+        let ef_cdf = der_tlv(0x30, &cdf_body);
+
+        // EF.PrKDF: single auth private key (sign=1, nonRepudiation=0), id=[0x01],
+        // authId=[0x11], keyReference=0x03.
+        let mut prkdf_coa = Vec::new();
+        prkdf_coa.extend_from_slice(&der_tlv(0x0C, b"Auth Key"));
+        prkdf_coa.extend_from_slice(&der_tlv(0x04, &[0x11]));
+        let mut prkdf_cka = Vec::new();
+        prkdf_cka.extend_from_slice(&der_tlv(0x04, &[0x01]));
+        // usage BIT STRING: bit 2 (sign) = 0x20, 5 unused bits
+        prkdf_cka.extend_from_slice(&[0x03, 0x02, 0x05, 0x20]);
+        prkdf_cka.extend_from_slice(&[0x02, 0x01, CUSTOM_KEY_REF]);
+        let mut prkdf_body = Vec::new();
+        prkdf_body.extend_from_slice(&der_tlv(0x30, &prkdf_coa));
+        prkdf_body.extend_from_slice(&der_tlv(0x30, &prkdf_cka));
+        prkdf_body.extend_from_slice(&der_tlv(
+            0xA1,
+            &der_tlv(0x30, &der_tlv(0x30, &der_tlv(0x04, &[]))),
+        ));
+        let ef_prkdf = der_tlv(0xA0, &prkdf_body);
+
+        let ef_aod = build_aod_record(
+            0x11,
+            CUSTOM_PIN1_REF,
+            CUSTOM_MIN,
+            CUSTOM_STORED,
+            CUSTOM_MAX,
+            Some(CUSTOM_PAD),
+        );
+
+        let token_info = token_info_der_fixture();
+
+        // 1. Token discovery via `build_token_objects_from_card`.
+        let doc_path = refineid_apdu::iso7816::AbsolutePath::new(vec![
+            refineid_pkcs15::DF_ESTONIAN_PERSONAL_DATA_FID,
+            refineid_pkcs15::EF_ESTONIAN_DOCUMENT_NUMBER_FID,
+        ])
+        .expect("DF.DD / EF.5007 absolute path is valid");
+        let select_doc_wire = refineid_apdu::iso7816::SelectFile {
+            class: refineid_apdu::ApduClass::Plain,
+            target: refineid_apdu::iso7816::SelectFileTarget::AbsolutePath(doc_path),
+            response_mode: refineid_apdu::iso7816::SelectFileResponseMode::Fcp,
+        }
+        .into_apdu()
+        .as_bytes()
+        .to_vec();
+        let mut discovery_steps: Vec<(Vec<u8>, Result<refineid_apdu::ResponseApdu, String>)> = vec![
+            // FINEID probe fails (card does not publish standard PKCS15_AID).
+            (
+                select_pkcs15_wire(),
+                Ok(apdu_response(&[], StatusWord::FileNotFound)),
+            ),
+            // EF.DIR discovery.
+            (
+                select_mf_wire(),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                select_ef_wire(refineid_pkcs15::EF_DIR_FID),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                read_binary_wire(0),
+                Ok(apdu_response(&ef_dir, StatusWord::EndOfFile)),
+            ),
+            // EF.ODF under custom AID.
+            (
+                select_aid_wire(CUSTOM_AID),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                select_ef_wire(refineid_pkcs15::EF_ODF_FID),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                read_binary_wire(0),
+                Ok(apdu_response(&ef_odf, StatusWord::EndOfFile)),
+            ),
+            // EF.CDF at 3F00/5201.
+            (
+                select_abs_path_no_fci_wire(&[CUSTOM_CDF_EF]),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                read_binary_wire(0),
+                Ok(apdu_response(&ef_cdf, StatusWord::EndOfFile)),
+            ),
+            // EF.PrKDF at 3F00/5202.
+            (
+                select_abs_path_no_fci_wire(&[CUSTOM_PRKDF_EF]),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                read_binary_wire(0),
+                Ok(apdu_response(&ef_prkdf, StatusWord::EndOfFile)),
+            ),
+            // EF.AOD at 3F00/5203.
+            (
+                select_abs_path_no_fci_wire(&[CUSTOM_AOD_EF]),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                read_binary_wire(0),
+                Ok(apdu_response(&ef_aod, StatusWord::EndOfFile)),
+            ),
+            // Re-select custom AID at end of discover_authentication_profile.
+            (
+                select_aid_wire(CUSTOM_AID),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            // Read certificate at 3F00/DF22/4411 in chunked READ BINARY.
+            (
+                select_abs_path_no_fci_wire(&[CUSTOM_CERT_DF, CUSTOM_CERT_EF]),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+        ];
+        let mut cert_offset = 0_usize;
+        while cert_offset < AUTH_CERT_DER.len() {
+            let chunk_end = cert_offset
+                .saturating_add(usize::from(TOKEN_INFO_READ_CHUNK))
+                .min(AUTH_CERT_DER.len());
+            let sw = if chunk_end == AUTH_CERT_DER.len() {
+                StatusWord::EndOfFile
+            } else {
+                StatusWord::Success
+            };
+            discovery_steps.push((
+                read_binary_wire(u16::try_from(cert_offset).expect("offset fits u16")),
+                Ok(apdu_response(&AUTH_CERT_DER[cert_offset..chunk_end], sw)),
+            ));
+            cert_offset = chunk_end;
+        }
+        // Document number absent (DF.DD/5007 + legacy MF/D003) -> fallback to EF.TokenInfo under custom AID.
+        discovery_steps.push((
+            select_doc_wire,
+            Ok(apdu_response(&[], StatusWord::FileNotFound)),
+        ));
+        discovery_steps.push((
+            select_mf_wire(),
+            Ok(apdu_response(&[], StatusWord::Success)),
+        ));
+        discovery_steps.push((
+            select_ef_wire(refineid_pkcs15::EF_ESTONIAN_DOCUMENT_NUMBER_LEGACY_FID),
+            Ok(apdu_response(&[], StatusWord::FileNotFound)),
+        ));
+        discovery_steps.push((
+            select_any_fid_wire(refineid_pkcs15::EF_ESTONIAN_DOCUMENT_NUMBER_LEGACY_FID),
+            Ok(apdu_response(&[], StatusWord::FileNotFound)),
+        ));
+        discovery_steps.push((
+            select_aid_wire(CUSTOM_AID),
+            Ok(apdu_response(&[], StatusWord::Success)),
+        ));
+        discovery_steps.push((
+            select_token_info_wire(),
+            Ok(apdu_response(&[], StatusWord::Success)),
+        ));
+        discovery_steps.push((
+            read_token_info_wire(),
+            Ok(apdu_response(&token_info, StatusWord::Success)),
+        ));
+
+        let mut discovery_card = ScriptedLoginCard::new(discovery_steps, None);
+        let objects = super::build_token_objects_from_card(&mut discovery_card, Vec::new(), |_| {})
+            .expect("directory-driven discovery builds Estonian TokenObjects");
+        discovery_card.assert_drained();
+        assert_eq!(
+            objects.pin_scheme(),
+            Some(refineid_auth::PinReferenceScheme::Estonian)
+        );
+        assert_eq!(
+            objects.pin1_length_range(),
+            Some(refineid_auth::PasswordLengthRange::new(CUSTOM_MIN, CUSTOM_MAX).expect("range"))
+        );
+        let profile = objects.session_profile().clone();
+
+        // 2. Login confirms live EF.AOD and verifies with custom P2=0x84, storedLength=8, padChar=0xFF.
+        let pristine = refineid_auth::PinReferenceScheme::Estonian.pin_retry_limit();
+        let probe_ok = Ok(apdu_response(
+            &[],
+            StatusWord::PinIncorrect {
+                retries: retries(pristine),
+            },
+        ));
+        let login_steps = vec![
+            (
+                select_abs_path_no_fci_wire(&[CUSTOM_AOD_EF]),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                read_binary_wire(0),
+                Ok(apdu_response(&ef_aod, StatusWord::EndOfFile)),
+            ),
+            (
+                select_aid_wire(CUSTOM_AID),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (probe_ref_wire(CUSTOM_PIN1_REF), probe_ok.clone()),
+            (
+                select_aid_wire(CUSTOM_AID),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                select_token_info_wire(),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                read_token_info_wire(),
+                Ok(apdu_response(&token_info, StatusWord::Success)),
+            ),
+            (probe_ref_wire(CUSTOM_PIN1_REF), probe_ok.clone()),
+        ];
+        let mut login_card = ScriptedLoginCard::new(login_steps, Some(Ok(StatusWord::Success)));
+        let pin_cache = std::sync::Arc::new(std::sync::Mutex::new(login_cache()));
+        let pin_digits = *b"54321";
+        let pin = crate::pin::PinBytes::try_from(pin_digits).expect("5-digit PIN fits 5..=8");
+        super::run_card_login_with_profile(
+            &mut login_card,
+            || Ok(LOGIN_READER_EVENTS),
+            &pin_cache,
+            pin,
+            &profile,
+        )
+        .expect("directory login succeeds with live-confirmed EF.AOD parameters");
+        login_card.assert_drained();
+        let verify_wire = login_card
+            .last_credential_wire
+            .as_ref()
+            .expect("VERIFY wire recorded");
+        assert_eq!(verify_wire[3], CUSTOM_PIN1_REF);
+        assert_eq!(verify_wire[4], CUSTOM_STORED);
+        assert_eq!(
+            &verify_wire[5..],
+            &[
+                b'5', b'4', b'3', b'2', b'1', CUSTOM_PAD, CUSTOM_PAD, CUSTOM_PAD
+            ]
+        );
+
+        // 3. Sign re-confirms live EF.AOD, checks out bound PIN1, verifies with custom P2/pad,
+        //    and issues MSE:Set with re-keyed EF.PrKDF key reference 0x03.
+        let digest = refineid_digest::Sha384::of(b"directory re-keyed estonian sign test");
+        let signature = vec![SIGNATURE_FILL; super::ECDSA_P384_SIGNATURE_BYTES];
+        let mse_wire = refineid_sign::commands::MseSet {
+            alg_ref: refineid_sign::commands::SignatureAlgRef::SHA384_ECDSA,
+            key_ref: CUSTOM_KEY_REF,
+        }
+        .into_apdu()
+        .expect("MSE:Set encodes")
+        .as_bytes()
+        .to_vec();
+        let hash_wire = refineid_sign::commands::PsoHashExternal {
+            hash: refineid_sign::commands::ExternalHashValue::Sha384(*digest.as_bytes()),
+        }
+        .into_apdu()
+        .expect("PSO:HASH encodes")
+        .as_bytes()
+        .to_vec();
+        let cds_le = refineid_sign::commands::expected_length_le(super::ECDSA_P384_SIGNATURE_BYTES);
+        let cds_wire = refineid_sign::commands::PsoComputeDigitalSignature
+            .into_apdu(cds_le)
+            .as_bytes()
+            .to_vec();
+        let sign_steps = vec![
+            (
+                select_abs_path_no_fci_wire(&[CUSTOM_AOD_EF]),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                read_binary_wire(0),
+                Ok(apdu_response(&ef_aod, StatusWord::EndOfFile)),
+            ),
+            (
+                select_aid_wire(CUSTOM_AID),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (probe_ref_wire(CUSTOM_PIN1_REF), probe_ok.clone()),
+            (
+                select_aid_wire(CUSTOM_AID),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                select_token_info_wire(),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                read_token_info_wire(),
+                Ok(apdu_response(&token_info, StatusWord::Success)),
+            ),
+            (probe_ref_wire(CUSTOM_PIN1_REF), probe_ok),
+            (mse_wire, Ok(apdu_response(&[], StatusWord::Success))),
+            (hash_wire, Ok(apdu_response(&[], StatusWord::Success))),
+            (cds_wire, Ok(apdu_response(&signature, StatusWord::Success))),
+        ];
+        let mut sign_card = ScriptedLoginCard::new(sign_steps, Some(Ok(StatusWord::Success)));
+        let request =
+            crate::sign::CardSignInput::parse(crate::sign::Mechanism::Ecdsa, digest.as_bytes())
+                .expect("SHA-384 ECDSA digest parses");
+        let signed = super::run_card_sign_with_profile(
+            &mut sign_card,
+            || Ok(LOGIN_READER_EVENTS),
+            &pin_cache,
+            &profile,
+            request,
+        )
+        .expect("directory sign checks out bound PIN1 and uses EF.PrKDF key ref");
+        assert_eq!(signed, signature);
+        sign_card.assert_drained();
+        assert_eq!(sign_card.credentials_sent, 1);
+        assert!(
+            pin_cache
+                .lock()
+                .expect("cache mutex is unpoisoned")
+                .holds_pin1()
+        );
+    }
+
+    #[test]
+    fn directory_login_and_sign_fail_closed_with_zero_credentials_when_live_aod_drifts_or_omits_pad()
+     {
+        const CUSTOM_AID: &[u8] = &[0xD2, 0x33, 0x00, 0x00, 0x00, 0x45, 0x45, 0x32];
+        const CUSTOM_AOD_EF: refineid_apdu::FileId = refineid_apdu::FileId::from_u16(0x5203);
+        let original_aod = build_aod_record(0x11, 0x84, 4, 12, 12, Some(0x00));
+        let profile = super::CardSessionProfile::Directory(parsed_directory_profile(
+            CUSTOM_AID,
+            CUSTOM_AOD_EF,
+            0x01,
+            0x11,
+            &original_aod,
+            0x84,
+        ));
+
+        let drifted_pad = build_aod_record(0x11, 0x84, 4, 12, 12, Some(0xFF));
+        let omitted_pad = build_aod_record(0x11, 0x84, 4, 12, 12, None);
+        let digest = refineid_digest::Sha384::of(b"drifted aod sign must send zero credentials");
+
+        for bad_aod in [drifted_pad, omitted_pad] {
+            let login_steps = vec![
+                (
+                    select_abs_path_no_fci_wire(&[CUSTOM_AOD_EF]),
+                    Ok(apdu_response(&[], StatusWord::Success)),
+                ),
+                (
+                    read_binary_wire(0),
+                    Ok(apdu_response(&bad_aod, StatusWord::EndOfFile)),
+                ),
+            ];
+            let mut login_card = ScriptedLoginCard::new(login_steps.clone(), None);
+            let login_cache_arc = std::sync::Arc::new(std::sync::Mutex::new(held_login_cache()));
+            let login_res = super::run_card_login_with_profile(
+                &mut login_card,
+                || Ok(LOGIN_READER_EVENTS),
+                &login_cache_arc,
+                random_pin(),
+                &profile,
+            );
+            assert_eq!(login_res, Err(CKR_DEVICE_ERROR));
+            login_card.assert_drained();
+            assert_eq!(login_card.credentials_sent, 0);
+            assert!(
+                !login_cache_arc
+                    .lock()
+                    .expect("cache mutex is unpoisoned")
+                    .holds_pin1()
+            );
+
+            let mut sign_card = ScriptedLoginCard::new(login_steps, None);
+            let sign_cache = std::sync::Arc::new(std::sync::Mutex::new(held_login_cache()));
+            let request =
+                crate::sign::CardSignInput::parse(crate::sign::Mechanism::Ecdsa, digest.as_bytes())
+                    .expect("SHA-384 ECDSA digest parses");
+            let sign_res = super::run_card_sign_with_profile(
+                &mut sign_card,
+                || Ok(LOGIN_READER_EVENTS),
+                &sign_cache,
+                &profile,
+                request,
+            );
+            assert_eq!(sign_res, Err(CKR_DEVICE_ERROR));
+            sign_card.assert_drained();
+            assert_eq!(sign_card.credentials_sent, 0);
+            assert!(
+                !sign_cache
+                    .lock()
+                    .expect("cache mutex is unpoisoned")
+                    .holds_pin1()
+            );
+        }
+    }
+
+    #[test]
+    fn estonian_auto_detected_login_falls_back_to_document_number_when_token_info_is_absent() {
+        const DOC_NUMBER_TEXT: &str = "AA0000000";
+        let scheme = refineid_auth::PinReferenceScheme::Estonian;
+        let pristine = scheme.pin_retry_limit();
+        let probe_for = |target: refineid_auth::PinReferenceScheme| {
+            probe_ref_wire(target.reference(refineid_auth::PinSlot::Pin1))
+        };
+        let doc_path = refineid_apdu::iso7816::AbsolutePath::new(vec![
+            refineid_pkcs15::DF_ESTONIAN_PERSONAL_DATA_FID,
+            refineid_pkcs15::EF_ESTONIAN_DOCUMENT_NUMBER_FID,
+        ])
+        .expect("DF.DD / EF.5007 absolute path is valid");
+        let select_doc_wire = refineid_apdu::iso7816::SelectFile {
+            class: refineid_apdu::ApduClass::Plain,
+            target: refineid_apdu::iso7816::SelectFileTarget::AbsolutePath(doc_path),
+            response_mode: refineid_apdu::iso7816::SelectFileResponseMode::Fcp,
+        }
+        .into_apdu()
+        .as_bytes()
+        .to_vec();
+        let probe_cap = u8::try_from(refineid_pkcs15::DOCUMENT_NUMBER_CHARS + 1)
+            .expect("document-number probe cap fits u8");
+        let read_doc_wire = refineid_apdu::iso7816::ReadBinary {
+            class: refineid_apdu::ApduClass::Plain,
+            offset: refineid_apdu::iso7816::ReadBinaryOffset::Direct(
+                refineid_apdu::iso7816::DirectOffset15::try_new(0).expect("offset zero is valid"),
+            ),
+            le: probe_cap,
+        }
+        .into_apdu()
+        .as_bytes()
+        .to_vec();
+        let probe_ok = Ok(apdu_response(
+            &[],
+            StatusWord::PinIncorrect {
+                retries: retries(pristine),
+            },
+        ));
+        let steps = vec![
+            (
+                select_pkcs15_wire(),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                probe_for(refineid_auth::PinReferenceScheme::Citizen),
+                Ok(apdu_response(&[], StatusWord::ReferenceDataNotFound)),
+            ),
+            (
+                probe_for(refineid_auth::PinReferenceScheme::Organizational),
+                Ok(apdu_response(&[], StatusWord::ReferenceDataNotFound)),
+            ),
+            (probe_for(scheme), probe_ok.clone()),
+            (
+                select_pkcs15_wire(),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                select_token_info_wire(),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                read_token_info_wire(),
+                Ok(apdu_response(&[], StatusWord::FileNotFound)),
+            ),
+            (select_doc_wire, Ok(apdu_response(&[], StatusWord::Success))),
+            (
+                read_doc_wire,
+                Ok(apdu_response(
+                    DOC_NUMBER_TEXT.as_bytes(),
+                    StatusWord::Success,
+                )),
+            ),
+            (
+                select_pkcs15_wire(),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (probe_for(scheme), probe_ok),
+        ];
+        let mut card = ScriptedLoginCard::new(steps, Some(Ok(StatusWord::Success)));
+        let pin_cache = std::sync::Arc::new(std::sync::Mutex::new(login_cache()));
+        super::run_card_login_with_profile(
+            &mut card,
+            || Ok(LOGIN_READER_EVENTS),
+            &pin_cache,
+            random_pin(),
+            &super::CardSessionProfile::Fineid,
+        )
+        .expect("auto-detected Estonian login falls back to document number when EF.TokenInfo is absent");
+        card.assert_drained();
+        let mut guard = pin_cache.lock().expect("cache mutex is unpoisoned");
+        let expected_serial = refineid_pkcs15::TokenSerial::new(DOC_NUMBER_TEXT.to_owned());
+        assert!(
+            guard
+                .checkout_pin1(
+                    &expected_serial,
+                    LOGIN_READER_EVENTS,
+                    scheme,
+                    PinStatus::Remaining(retries(pristine)),
+                )
+                .is_some(),
+            "held PIN1 must bind to the fallback document number and Estonian scheme"
+        );
+    }
+
+    #[test]
+    fn estonian_login_does_not_fall_back_to_document_number_on_token_info_transport_error() {
+        let scheme = refineid_auth::PinReferenceScheme::Estonian;
+        let pristine = scheme.pin_retry_limit();
+        let probe_for = |target: refineid_auth::PinReferenceScheme| {
+            probe_ref_wire(target.reference(refineid_auth::PinSlot::Pin1))
+        };
+        let steps = vec![
+            (
+                select_pkcs15_wire(),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                probe_for(refineid_auth::PinReferenceScheme::Citizen),
+                Ok(apdu_response(&[], StatusWord::ReferenceDataNotFound)),
+            ),
+            (
+                probe_for(refineid_auth::PinReferenceScheme::Organizational),
+                Ok(apdu_response(&[], StatusWord::ReferenceDataNotFound)),
+            ),
+            (
+                probe_for(scheme),
+                Ok(apdu_response(
+                    &[],
+                    StatusWord::PinIncorrect {
+                        retries: retries(pristine),
+                    },
+                )),
+            ),
+            (
+                select_pkcs15_wire(),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                select_token_info_wire(),
+                Err("token info transport fault".to_owned()),
+            ),
+        ];
+        let mut card = ScriptedLoginCard::new(steps, None);
+        let pin_cache = std::sync::Arc::new(std::sync::Mutex::new(held_login_cache()));
+        let res = super::run_card_login_with_profile(
+            &mut card,
+            || Ok(LOGIN_READER_EVENTS),
+            &pin_cache,
+            random_pin(),
+            &super::CardSessionProfile::Fineid,
+        );
+        assert_eq!(res, Err(CKR_DEVICE_ERROR));
+        card.assert_drained();
+        assert!(
+            !pin_cache
+                .lock()
+                .expect("cache mutex is unpoisoned")
+                .holds_pin1()
+        );
+    }
+
+    #[cfg(feature = "pin-change")]
+    #[test]
+    fn directory_change_pin1_honors_live_aod_parameters_and_fails_closed_on_drift() {
+        const CUSTOM_AID: &[u8] = &[0xD2, 0x33, 0x00, 0x00, 0x00, 0x45, 0x45, 0x32];
+        const CUSTOM_AOD_EF: refineid_apdu::FileId = refineid_apdu::FileId::from_u16(0x5203);
+        const CUSTOM_PIN1_REF: u8 = 0x84;
+        const CUSTOM_STORED: u8 = 8;
+        const CUSTOM_PAD: u8 = 0xFF;
+
+        let ef_aod = build_aod_record(0x11, CUSTOM_PIN1_REF, 5, CUSTOM_STORED, 8, Some(CUSTOM_PAD));
+        let profile = super::CardSessionProfile::Directory(parsed_directory_profile(
+            CUSTOM_AID,
+            CUSTOM_AOD_EF,
+            0x01,
+            0x11,
+            &ef_aod,
+            CUSTOM_PIN1_REF,
+        ));
+        let pristine = refineid_auth::PinReferenceScheme::Estonian.pin_retry_limit();
+        let steps = vec![
+            (
+                select_abs_path_no_fci_wire(&[CUSTOM_AOD_EF]),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                read_binary_wire(0),
+                Ok(apdu_response(&ef_aod, StatusWord::EndOfFile)),
+            ),
+            (
+                select_aid_wire(CUSTOM_AID),
+                Ok(apdu_response(&[], StatusWord::Success)),
+            ),
+            (
+                probe_ref_wire(CUSTOM_PIN1_REF),
+                Ok(apdu_response(
+                    &[],
+                    StatusWord::PinIncorrect {
+                        retries: retries(pristine),
+                    },
+                )),
+            ),
+        ];
+        let mut card = ScriptedLoginCard::new(steps, Some(Ok(StatusWord::Success)));
+        let current = crate::pin::PinBytes::try_from(*b"54321").expect("current PIN1");
+        let next = crate::pin::PinBytes::try_from(*b"67890").expect("new PIN1");
+        super::run_card_change_pin1_with_profile(&mut card, current, next, &profile)
+            .expect("directory PIN1 change succeeds");
+        card.assert_drained();
+        let wire = card
+            .last_credential_wire
+            .as_ref()
+            .expect("CHANGE REFERENCE DATA wire recorded");
+        assert_eq!(wire[1], refineid_auth::manage::CHANGE_REFERENCE_DATA_INS);
+        assert_eq!(wire[3], CUSTOM_PIN1_REF);
+        assert_eq!(wire[4], CUSTOM_STORED * 2);
+        assert_eq!(
+            &wire[5..],
+            &[
+                b'5', b'4', b'3', b'2', b'1', CUSTOM_PAD, CUSTOM_PAD, CUSTOM_PAD, b'6', b'7', b'8',
+                b'9', b'0', CUSTOM_PAD, CUSTOM_PAD, CUSTOM_PAD,
+            ]
+        );
     }
 }

@@ -19,6 +19,18 @@ url = "https://raw.githubusercontent.com/divviup/libprio-rs/main/supply-chain/au
 [imports.mozilla]
 url = "https://raw.githubusercontent.com/mozilla/supply-chain/main/audits.toml"
 
+[policy.askama]
+audit-as-crates-io = false
+
+[policy.askama_derive]
+audit-as-crates-io = false
+
+[policy.askama_macros]
+audit-as-crates-io = false
+
+[policy.askama_parser]
+audit-as-crates-io = false
+
 [[exemptions.aead]]
 version = "0.5.2"
 criteria = "safe-to-deploy"
@@ -47,20 +59,8 @@ criteria = "safe-to-deploy"
 version = "1.0.104"
 criteria = "safe-to-deploy"
 
-[[exemptions.askama]]
-version = "0.16.1"
-criteria = "safe-to-deploy"
-
-[[exemptions.askama_derive]]
-version = "0.16.1"
-criteria = "safe-to-deploy"
-
-[[exemptions.askama_macros]]
-version = "0.16.1"
-criteria = "safe-to-deploy"
-
-[[exemptions.askama_parser]]
-version = "0.16.1"
+[[exemptions.async-trait]]
+version = "0.1.92"
 criteria = "safe-to-deploy"
 
 [[exemptions.autocfg]]
@@ -75,20 +75,8 @@ criteria = "safe-to-deploy"
 version = "1.8.3"
 criteria = "safe-to-deploy"
 
-[[exemptions.basic-toml]]
-version = "0.1.10"
-criteria = "safe-to-deploy"
-
 [[exemptions.bitflags]]
 version = "2.13.2"
-criteria = "safe-to-deploy"
-
-[[exemptions.blake2]]
-version = "0.10.6"
-criteria = "safe-to-deploy"
-
-[[exemptions.block-buffer]]
-version = "0.10.4"
 criteria = "safe-to-deploy"
 
 [[exemptions.block-buffer]]
@@ -188,7 +176,7 @@ version = "0.4.8"
 criteria = "safe-to-deploy"
 
 [[exemptions.curve25519-dalek]]
-version = "4.1.3"
+version = "5.1.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.curve25519-dalek-derive]]
@@ -208,11 +196,11 @@ version = "0.8.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.digest]]
-version = "0.10.7"
+version = "0.11.3"
 criteria = "safe-to-deploy"
 
-[[exemptions.digest]]
-version = "0.11.3"
+[[exemptions.ecdsa]]
+version = "0.17.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.elliptic-curve]]
@@ -277,6 +265,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.hashbrown]]
 version = "0.17.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.hkdf]]
+version = "0.13.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.hmac]]
@@ -380,11 +372,11 @@ version = "1.0.107"
 criteria = "safe-to-deploy"
 
 [[exemptions.r-efi]]
-version = "5.3.0"
+version = "6.0.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.r-efi]]
-version = "6.0.0"
+[[exemptions.rfc6979]]
+version = "0.6.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.rustc-hash]]
@@ -440,7 +432,7 @@ version = "1.0.229"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_json]]
-version = "1.0.154"
+version = "1.0.157"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde_spanned]]
@@ -459,6 +451,10 @@ criteria = "safe-to-deploy"
 version = "0.11.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.signature]]
+version = "3.0.0"
+criteria = "safe-to-deploy"
+
 [[exemptions.siphasher]]
 version = "1.0.4"
 criteria = "safe-to-deploy"
@@ -472,7 +468,7 @@ version = "0.3.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.snow]]
-version = "0.10.0"
+version = "0.10.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.spki]]
@@ -487,12 +483,20 @@ criteria = "safe-to-deploy"
 version = "3.0.9"
 criteria = "safe-to-deploy"
 
+[[exemptions.target-lexicon]]
+version = "0.13.6"
+criteria = "safe-to-deploy"
+
 [[exemptions.target-tuple]]
 version = "1.0.2"
 criteria = "safe-to-run"
 
 [[exemptions.tempfile]]
 version = "3.27.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.termcolor]]
+version = "1.4.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.textwrap]]
@@ -537,6 +541,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.unicode-width]]
 version = "0.2.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.uniffi_parse_rs]]
+version = "0.33.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.universal-hash]]

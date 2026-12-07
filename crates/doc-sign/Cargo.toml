@@ -43,6 +43,7 @@ refineid-pkcs15 = { workspace = true, optional = true }
 refineid-remote.workspace = true
 refineid-sign = { workspace = true, optional = true }
 
+base64ct.workspace = true
 const-oid.workspace = true
 crypto-bigint.workspace = true
 getrandom.workspace = true
@@ -54,6 +55,8 @@ spki.workspace = true
 x509-cert.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 refineid-cms = { workspace = true, features = ["testkit"] }
@@ -61,3 +64,9 @@ trybuild.workspace = true
 
 [lints]
 workspace = true
+
+# The independent validation gate: needs the testkit and a DSS runtime,
+# so it runs only through scripts/dss-gate.sh.
+[[test]]
+name = "dss_gate"
+required-features = ["testkit"]

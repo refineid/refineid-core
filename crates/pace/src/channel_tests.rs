@@ -41,14 +41,17 @@ use crate::testkit::{OrganizationalCard, organizational_card_access};
 use crate::{OpenedByPin1, OpenedByPin2, OpenedByPuk, SmTransport, run_pace};
 
 /// A synthetic PUK, eight ASCII digits.
+// codeql[rust/hard-coded-cryptographic-value]: Synthetic test-only PUK fixture.
 const SYNTHETIC_PUK: &[u8] = b"31415926";
 /// A synthetic PIN 1, the one PACE opened the PIN 1 channel with.
+// codeql[rust/hard-coded-cryptographic-value]: Synthetic test-only PIN 1 fixture.
 const SYNTHETIC_PIN1: &[u8] = b"2718";
 /// A synthetic new PIN 1.
 const NEW_PIN1: &[u8] = b"161803";
 /// A synthetic new PIN 2.
 const NEW_PIN2: &[u8] = b"141421";
 /// A synthetic PIN 2, the one PACE opened the PIN 2 channel with.
+// codeql[rust/hard-coded-cryptographic-value]: Synthetic test-only PIN 2 fixture.
 const SYNTHETIC_PIN2: &[u8] = b"173205";
 /// A PIN's initial tries on the organizational card (FINEID S4-2 v4.0
 /// section 4.3).
@@ -61,9 +64,9 @@ const SHORT_PIN2: &[u8] = b"1234";
 /// section 4.3.2).
 const PUK_INITIAL_TRIES: u8 = 5;
 /// The lowest count the floor serves.
-const TRIES_AT_FLOOR: u8 = 3;
-/// Just below the floor.
-const TRIES_BELOW_FLOOR: u8 = 2;
+const TRIES_AT_FLOOR: u8 = 2;
+/// Just below the floor (the last try).
+const TRIES_BELOW_FLOOR: u8 = 1;
 /// A status word outside the modeled set, an answer whose effect on the
 /// counter is unknown.
 const UNMODELED_SW: u16 = 0x6F00;

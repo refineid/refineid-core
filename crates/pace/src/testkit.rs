@@ -68,6 +68,7 @@ const CARD_MAPPING_SCALAR: u64 = 7_340_033;
 const CARD_KEY_AGREEMENT_SCALAR: u64 = 9_437_189;
 /// The card's synthetic nonce, two AES blocks of ASCII, as the
 /// organizational card sends.
+// codeql[rust/hard-coded-cryptographic-value]: Deterministic test-emulator nonce fixture.
 const CARD_NONCE: &[u8; AES_BLOCK + AES_BLOCK] = b"emulated organizational nonce...";
 
 /// Exchange index of the opening `MSE:Set AT`.

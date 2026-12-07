@@ -77,6 +77,8 @@ pub use cpace::{
     encode_pairing_context_v2, hkdf_expand_sha512_32, hkdf_extract_sha512, sample_scalar_canonical,
     sample_scalar_wide, standard_pairing_context_v2, verify_tag_constant_time,
 };
+#[cfg(feature = "test-vectors")]
+pub use crypto::snow_builder_for_testing;
 pub use crypto::{
     CryptoError, HandshakeChannel, HandshakeCompletion, HandshakeRole, OpenError, PairKeyMaterial,
     PairingHandshakeParameters, SecureChannel, SessionHandshakeParameters, compute_grants_hash,
@@ -162,9 +164,8 @@ pub use types::{
     MANDATORY_PAIRING_SUITE, MANDATORY_SESSION_SUITE, MAX_ACTIVE_OPERATIONS, MAX_FRAME_PLAINTEXT,
     MAX_FRAME_SIZE, MINIMUM_REMAINING_ATTEMPTS, NOISE_TAG_SIZE, OFFER_ID_SIZE, OFFER_TTL_MS,
     OPERATION_ID_SIZE, OfferId, OperationId, PAIR_ID_SIZE, PAIRING_SECRET_SIZE, PairId,
-    PairingSecret, ProfileName, QUIT_WITHDRAWAL_BOUND_MS, REDIAL_WINDOW_MS,
-    REVOCATION_ATTEMPT_BOUND_MS, SESSION_ID_SIZE, SESSION_READY_NONCE_SIZE, SessionId,
-    WIRE_VERSION, X25519_KEY_SIZE,
+    PairingSecret, ProfileName, QUIT_WITHDRAWAL_BOUND_MS, REDIAL_WINDOW_MS, SESSION_ID_SIZE,
+    SESSION_READY_NONCE_SIZE, SessionId, WIRE_VERSION, X25519_KEY_SIZE,
 };
 pub use wire::{
     Envelope, MessageType, SequenceGuard, WireError, WireValue, decode_deterministic_cbor,

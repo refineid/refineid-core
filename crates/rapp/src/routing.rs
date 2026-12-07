@@ -14,7 +14,7 @@
 
 //! How a stored pairing finds its peer without naming itself on the wire:
 //! rotating discovery hints (hierarchy specification §4.3) and per-dial
-//! session routing tags (RAPP v26.11.2 §2.2.1).
+//! session routing tags (RAPP v26.11.8 §2.2.1).
 //!
 //! Both are keyed by the pairing's static X25519 agreement, which only the
 //! two endpoints know. A discovery hint changes every 15 minutes and a
@@ -84,7 +84,7 @@ impl core::fmt::Debug for DiscoveryKey {
 
 impl DiscoveryKey {
     /// Derives the key of a stored pairing. A pairing the peer never
-    /// confirmed storing is not announced (RAPP v26.11.2 section 4.3
+    /// confirmed storing is not announced (RAPP v26.11.8 section 4.3
     /// item 4).
     ///
     /// # Errors
@@ -238,7 +238,7 @@ impl core::fmt::Debug for RoutingKey {
 
 impl RoutingKey {
     /// Derives the key of a stored pairing. A pairing the peer never
-    /// confirmed storing neither routes nor dials (RAPP v26.11.2 section
+    /// confirmed storing neither routes nor dials (RAPP v26.11.8 section
     /// 4.3 item 4).
     ///
     /// # Errors
@@ -301,6 +301,7 @@ impl RoutingKey {
         profile: TransportProfile,
         random: impl FnOnce(&mut [u8]) -> Result<(), RandomUnavailable>,
     ) -> Result<SessionRouting, RandomUnavailable> {
+        // codeql[rust/hard-coded-cryptographic-value]: Stack buffer overwritten by `random(&mut nonce)?` on the next line.
         let mut nonce = [0_u8; ROUTING_NONCE_SIZE];
         random(&mut nonce)?;
         Ok(SessionRouting {
@@ -323,7 +324,7 @@ pub struct RandomUnavailable;
 pub enum RecordKeyError {
     /// The static agreement is the identity point.
     DegenerateAgreement(DegenerateAgreement),
-    /// The peer never confirmed that it stored the pairing (RAPP v26.11.2
+    /// The peer never confirmed that it stored the pairing (RAPP v26.11.8
     /// section 4.3 item 4).
     StorageUnconfirmed,
 }
@@ -432,8 +433,11 @@ mod tests {
 
     const FIRST_PRIVATE: u8 = 0x11;
     const SECOND_PRIVATE: u8 = 0x22;
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test pairing fixture.
     const PAIR_BYTE: u8 = 0x33;
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test nonce fixture.
     const NONCE_BYTE: u8 = 0x44;
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test pairing fixture.
     const OTHER_PAIR_BYTE: u8 = 0x55;
     const EPOCH: u64 = 1_990_560;
     const EPOCH_STEP: u64 = 1;
@@ -526,9 +530,11 @@ mod tests {
     #[test]
     fn the_replay_window_forgets_its_oldest_nonce() {
         let mut cache = RoutingReplayCache::default();
+        // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test replay-window fixture.
         let first = [0_u8; ROUTING_NONCE_SIZE];
         assert!(cache.admit(&first));
         for value in 1..=ROUTING_REPLAY_WINDOW {
+            // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test replay-window counter buffer.
             let mut nonce = [0_u8; ROUTING_NONCE_SIZE];
             nonce[..size_of::<u64>()]
                 .copy_from_slice(&u64::try_from(value).expect("small").to_be_bytes());

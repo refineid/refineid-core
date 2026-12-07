@@ -1,7 +1,7 @@
 // Copyright 2026 Petri Koistinen
 // Licensed under the Apache License, Version 2.0.
 
-//! Replay of the RAPP v26.11.2 transport-bound corpus sections: pairing
+//! Replay of the RAPP v26.11.8 transport-bound corpus sections: pairing
 //! offers, busy answers, CPace KC2 transcripts per transport, both Noise transcripts per
 //! transport (cross-checked against snow).
 
@@ -16,7 +16,7 @@ use refineid_rapp::{
 use serde::Deserialize;
 use sha2::{Sha512, digest::common::BlockSizeUser};
 
-const CORPUS: &str = include_str!("../../../doc/protocols/vectors/rapp-v26.11.2.json");
+const CORPUS: &str = include_str!("../../../doc/protocols/vectors/rapp-v26.11.8.json");
 
 #[derive(Deserialize)]
 struct Corpus {
@@ -223,7 +223,7 @@ const CPACE_DSI: &[u8] = b"CPaceRistretto255";
 
 /// The generator string is lv(DSI) || lv(PRS) || lv(zero padding) || lv(C) ||
 /// lv(SID), and its first three fields fill exactly one SHA-512 input block
-/// (RAPP v26.11.2 section 6.1.2).
+/// (RAPP v26.11.8 section 6.1.2).
 #[test]
 fn generator_strings_fill_one_hash_block_before_the_context() {
     let block = <Sha512 as BlockSizeUser>::block_size();
@@ -256,13 +256,13 @@ fn snow_transcript(vector: &NoiseVector) -> (Vec<String>, Vec<u8>) {
     let responder_public =
         x25519_public_key(&array(&vector.test_only_responder_static_private_hex));
     let psk: Option<[u8; 32]> = vector.test_only_pairing_secret_hex.as_deref().map(array);
-    let mut initiator = snow::Builder::new(params.clone())
+    let mut initiator = refineid_rapp::snow_builder_for_testing(params.clone())
         .local_private_key(&initiator_static)
         .expect("key")
         .fixed_ephemeral_key_for_testing_only(&initiator_ephemeral)
         .prologue(&prologue)
         .expect("prologue");
-    let mut responder = snow::Builder::new(params)
+    let mut responder = refineid_rapp::snow_builder_for_testing(params)
         .local_private_key(&responder_static)
         .expect("key")
         .fixed_ephemeral_key_for_testing_only(&responder_ephemeral)

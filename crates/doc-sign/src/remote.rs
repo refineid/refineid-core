@@ -20,7 +20,7 @@
 //! [`RemoteSigner::sign`] is one `sign_document` for a batch of one --
 //! a single document, or a package carrying the names of the files it
 //! holds -- or one `batch_sign_documents` for several single documents
-//! (RAPP v26.11.2 section 9.3). The phone shows the document names, and
+//! (RAPP v26.11.8 section 9.3). The phone shows the document names, and
 //! under a package's name every file it holds, asks for PIN 2 once on
 //! its own screen, and its card signs each digest; no PIN reaches this
 //! computer, and no document byte reaches the phone.
@@ -56,9 +56,8 @@ use crate::service::{
     SigningDevice, document_signer, ensure_visible_signature_format, finish_document,
     load_data_objects, verify_against_certificate,
 };
-use crate::x509_ext::NameExt as _;
 
-/// The UTF-8 byte length of one name the phone shows: RAPP v26.11.2
+/// The UTF-8 byte length of one name the phone shows: RAPP v26.11.8
 /// section 9.3, `document_name` and each entry of `document_names` and
 /// of `contained_files`, `tstr .size (1..256)`.
 const DOCUMENT_NAME_BYTES: RangeInclusive<usize> = 1..=MAX_DOCUMENT_NAME_BYTES;
@@ -119,7 +118,7 @@ impl fmt::Debug for UnvalidatedPhoneSignature {
 /// Why the paired phone produced no certificate or no signatures.
 ///
 /// The requester maps its own protocol's outcomes onto this closed
-/// set: RAPP v26.11.2 section 10.3 names the `operation.result` errors,
+/// set: RAPP v26.11.8 section 10.3 names the `operation.result` errors,
 /// and a session or link that ends before the result arrives is
 /// [`Self::Unreachable`] (section 9.3: an interrupted batch delivers no
 /// signature).
@@ -200,7 +199,7 @@ impl core::error::Error for PhoneCertificateError {}
 /// The name the phone shows the holder for one document, RAPP's
 /// `document_name`: a single document's file name, or a package's own
 /// name, the file name of the container the signing writes. Its UTF-8
-/// length is within RAPP v26.11.2 section 9.3's bound.
+/// length is within RAPP v26.11.8 section 9.3's bound.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocumentName(String);
 
@@ -336,7 +335,7 @@ impl PhoneSigningBatch {
 /// at most once per [`sign_on_phone`].
 pub trait RemoteSigner {
     /// The certificate of the phone's card's qualified-signature key:
-    /// `read_certificate` with kind `signature` (RAPP v26.11.2
+    /// `read_certificate` with kind `signature` (RAPP v26.11.8
     /// section 9.3).
     ///
     /// # Errors
@@ -770,7 +769,8 @@ mod tests {
         }
     }
 
-    /// A level-B request for `format`.
+    /// A level-B request for `format`, which only a development build
+    /// signs.
     fn request(format: Format, index: usize) -> DocumentRequest {
         DocumentRequest {
             format,
@@ -782,7 +782,7 @@ mod tests {
             signer_anchors: Vec::new(),
             timestamp_authorities: Vec::new(),
             timestamp_credentials: None,
-            build: SigningBuild::Release,
+            build: SigningBuild::Development,
         }
     }
 
@@ -1297,6 +1297,34 @@ mod tests {
             "refused for the lost timestamp",
         )?;
         check(&signed_files(&dir)?, &0, "no file under any name")
+    }
+
+    #[test]
+    fn a_release_build_writes_nothing_of_any_format_when_the_level_is_lost_after_signing()
+    -> TestResult {
+        for format in [
+            Format::AsicEXades,
+            Format::AsicECades,
+            Format::Cades,
+            Format::CadesDetached,
+        ] {
+            let dir = TempDir::new("phone-release-format-after-signing")?;
+            let mut phone = ScriptedPhone::p384(Answer::Sign);
+            let mut document = one(&dir, format, "note.txt", b"a note", 0)?;
+            document.document = DocumentRequest {
+                signer_anchors: vec![phone.certificate.clone()],
+                ..unreachable_lta(SigningBuild::Release)
+            };
+            document.document.format = format;
+            let reports = sign_on_phone(&mut phone, vec![document])?;
+            check(&phone.batches.len(), &1, "the phone signed")?;
+            check_true(
+                matches!(reports.as_slice(), [Err(SignErrorKind::Timestamp(_))]),
+                "refused for the lost timestamps",
+            )?;
+            check(&signed_files(&dir)?, &0, "no file under any name")?;
+        }
+        Ok(())
     }
 
     #[cfg(debug_assertions)]

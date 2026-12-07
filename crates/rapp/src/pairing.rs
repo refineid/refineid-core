@@ -52,11 +52,11 @@ pub struct PairRecord {
 }
 
 /// Days a custodian keeps the key of a forgotten pairing to deliver the
-/// `pairing_revoked` close on a later session (RAPP v26.11.2 section 4.6
+/// `pairing_revoked` close on a later session (RAPP v26.11.8 section 4.6
 /// item 3).
 pub const REVOCATION_NOTICE_DAYS: u64 = 30;
 /// Days a pairing lives without an established session before it expires
-/// (RAPP v26.11.2 section 4.6 item 5).
+/// (RAPP v26.11.8 section 4.6 item 5).
 pub const PAIRING_IDLE_EXPIRY_DAYS: u64 = 30;
 const MILLISECONDS_PER_DAY: u64 = 86_400_000;
 /// How long a forgotten pairing keeps its key for the close.
@@ -64,7 +64,7 @@ pub const REVOCATION_NOTICE_MS: u64 = REVOCATION_NOTICE_DAYS * MILLISECONDS_PER_
 /// How long a pairing lives without an established session.
 pub const PAIRING_IDLE_EXPIRY_MS: u64 = PAIRING_IDLE_EXPIRY_DAYS * MILLISECONDS_PER_DAY;
 
-/// What an idle-expiry sweep did with one pairing (RAPP v26.11.2 section
+/// What an idle-expiry sweep did with one pairing (RAPP v26.11.8 section
 /// 4.6 item 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SweepOutcome {
@@ -158,7 +158,7 @@ impl PairRecord {
     /// Constructs a validated pairing record whose storage the peer has
     /// confirmed. The pairing flow builds its record unconfirmed and
     /// confirms it only through an [`ActivePairing`](crate::ActivePairing)
-    /// (RAPP v26.11.2 section 4.3 item 4).
+    /// (RAPP v26.11.8 section 4.3 item 4).
     ///
     /// `peer_display_name` is the name the peer sent in its
     /// `pairing.hello` (section 4.3 item 4): the record has a name for its
@@ -308,10 +308,10 @@ impl PairRecord {
         self
     }
 
-    /// When its user forgot the pairing, or it expired (section 4.6 item 5),
-    /// while no session was open: the record serves nothing from then on
-    /// and keeps its key only to deliver the `pairing_revoked` close on the
-    /// next session (section 4.6 item 2).
+    /// When its user forgot the pairing, or it expired (section 4.6 item 5):
+    /// the record serves nothing from then on and keeps its key only to
+    /// deliver the `pairing_revoked` close on the next session (section 4.6
+    /// item 2), on a requester until the custodian echoes it (item 6).
     #[must_use]
     pub const fn forgotten_at_ms(&self) -> Option<u64> {
         self.forgotten_at_ms
@@ -330,12 +330,13 @@ impl PairRecord {
 
     /// Whether a forgotten record has kept its key as long as its role
     /// allows, at `now_ms`, milliseconds since the Unix epoch; it is then
-    /// destroyed untold. A custodian keeps it for [`REVOCATION_NOTICE_MS`]
-    /// (section 4.6 item 3); a requester for one bounded attempt of
-    /// [`REVOCATION_ATTEMPT_BOUND_MS`](crate::REVOCATION_ATTEMPT_BOUND_MS)
-    /// (section 4.6 item 6), and at once when `now_ms` is earlier than the
-    /// revocation, since a clock set back cannot show that the bound has
-    /// not passed.
+    /// destroyed untold (section 4.6 item 3). A custodian keeps it for
+    /// [`REVOCATION_NOTICE_MS`] after the forget. A requester keeps it in
+    /// its revocation backlog until the custodian echoes the close or the
+    /// pairing's idle expiry would have passed: [`PAIRING_IDLE_EXPIRY_MS`]
+    /// after its latest recorded session, or its creation while it has had
+    /// none, counted as [`Self::sweep`] counts and not from the forget
+    /// (section 4.6 item 6).
     #[must_use]
     pub const fn revocation_notice_expired(&self, now_ms: u64) -> bool {
         let Some(at_ms) = self.forgotten_at_ms else {
@@ -343,9 +344,7 @@ impl PairRecord {
         };
         match self.role {
             EndpointRole::Proxy => now_ms.saturating_sub(at_ms) >= REVOCATION_NOTICE_MS,
-            EndpointRole::Requester => {
-                now_ms < at_ms || now_ms - at_ms >= super::REVOCATION_ATTEMPT_BOUND_MS
-            }
+            EndpointRole::Requester => self.idle_limit_reached(now_ms),
         }
     }
 
@@ -826,7 +825,6 @@ mod tests {
         REVOCATION_NOTICE_MS, RecordStoreError, SweepOutcome, decode_pair_record,
         encode_pair_record,
     };
-    use crate::REVOCATION_ATTEMPT_BOUND_MS;
     use core::convert::Infallible;
 
     const CREATED_AT_MS: u64 = 1_700_000_000_000;
@@ -1138,17 +1136,31 @@ mod tests {
     }
 
     #[test]
-    fn a_requester_keeps_a_forgotten_key_for_one_bounded_attempt() {
-        let forgotten = record_as(0x42, EndpointRole::Requester).forgotten(FORGOTTEN_AT_MS);
-        assert!(!forgotten.revocation_notice_expired(FORGOTTEN_AT_MS));
+    fn a_requester_keeps_a_forgotten_key_until_its_idle_expiry_would_pass() {
+        let last_session_ms = CREATED_AT_MS + MILLISECONDS_PER_DAY;
+        let forgotten_ms = last_session_ms + MILLISECONDS_PER_DAY;
+        let forgotten = record_as(0x42, EndpointRole::Requester)
+            .with_session_at(last_session_ms)
+            .forgotten(forgotten_ms);
+        let expiry_ms = last_session_ms + PAIRING_IDLE_EXPIRY_MS;
+        assert!(!forgotten.revocation_notice_expired(forgotten_ms));
+        assert!(!forgotten.revocation_notice_expired(expiry_ms - 1));
         assert!(
-            !forgotten.revocation_notice_expired(FORGOTTEN_AT_MS + REVOCATION_ATTEMPT_BOUND_MS - 1)
+            forgotten.revocation_notice_expired(expiry_ms),
+            "30 days after the last session, not after the forget"
         );
-        assert!(forgotten.revocation_notice_expired(FORGOTTEN_AT_MS + REVOCATION_ATTEMPT_BOUND_MS));
+        assert!(forgotten.revocation_notice_expired(forgotten_ms + REVOCATION_NOTICE_MS - 1));
         assert!(
-            forgotten.revocation_notice_expired(FORGOTTEN_AT_MS - 1),
-            "a clock set back cannot keep the key"
+            !forgotten.revocation_notice_expired(forgotten_ms - 1),
+            "a clock set back counts as no time passed, as idle expiry does"
         );
+    }
+
+    #[test]
+    fn a_requester_forgetting_a_pairing_past_its_idle_limit_destroys_it_at_once() {
+        let forgotten = record_as(0x42, EndpointRole::Requester)
+            .forgotten(CREATED_AT_MS + PAIRING_IDLE_EXPIRY_MS);
+        assert!(forgotten.revocation_notice_expired(CREATED_AT_MS + PAIRING_IDLE_EXPIRY_MS));
     }
 
     #[test]

@@ -1,0 +1,11 @@
+error: cannot construct `QualifiedSignSession<_>` with struct literal syntax due to private fields
+ --> tests/ui/no_forged_qualified_sign_session.rs:5:5
+  |
+5 |     QualifiedSignSession {
+  |     ^^^^^^^^^^^^^^^^^^^^
+6 |         transport,
+  |         --------- private field
+7 |         scheme: SignScheme::Organizational,
+  |         ---------------------------------- private field
+  |
+  = note: ...and other private field `key` that was not provided

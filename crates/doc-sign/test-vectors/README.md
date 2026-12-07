@@ -45,7 +45,7 @@ The self-signed *United Nations CSCA* root certificate (RSA, `sha256WithRSAEncry
 The `verify` tests use it as a public RSA-PKCS1v15-SHA256 accept case:
 a self-signed certificate's signature verifies under its own key over its own TBS bytes, so no private key is needed.
 
-## `verification-stamp-{finnish,swedish,english}.txt`
+## `verification-stamp-{finnish,swedish,english,estonian}.txt`
 
 The verification stamp's content stream for each middle-line language, as `pades::prepare` renders it,
 with the random tilt's rotation line left out.

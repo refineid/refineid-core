@@ -12,11 +12,11 @@ members = [
     "crates/emrtd",
     "crates/pace",
     "crates/pcsc",
-    "crates/pin-cache",
     "crates/pkcs11",
     "crates/pkcs15",
     "crates/rapp",
     "crates/remote",
+    "crates/scs",
     "crates/sign",
     "crates/x509",
     "crates/doc-sign",
@@ -27,7 +27,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "26.11.7"
+version = "26.12.7"
 edition = "2024"
 license = "Apache-2.0"
 authors = ["Petri Koistinen"]
@@ -39,17 +39,11 @@ refineid-atr = { path = "crates/atr" }
 refineid-auth = { path = "crates/auth" }
 refineid-ber = { path = "crates/ber" }
 refineid-build-number = { path = "crates/build-number" }
-refineid-ccid = { path = "crates/ccid" }
 refineid-cms = { path = "crates/cms" }
 refineid-digest = { path = "crates/digest" }
-refineid-doc-sign = { path = "crates/doc-sign" }
-refineid-emrtd = { path = "crates/emrtd" }
 refineid-pace = { path = "crates/pace" }
 refineid-pcsc = { path = "crates/pcsc" }
-refineid-pin-cache = { path = "crates/pin-cache" }
-refineid-pkcs11 = { path = "crates/pkcs11" }
 refineid-pkcs15 = { path = "crates/pkcs15" }
-refineid-rapp = { path = "crates/rapp" }
 refineid-remote = { path = "crates/remote" }
 refineid-sign = { path = "crates/sign" }
 refineid-x509 = { path = "crates/x509" }
@@ -65,16 +59,26 @@ bp384 = { version = "0.14", default-features = false, features = ["arithmetic"] 
 # NIST P-256 and P-384 point arithmetic for PACE (crates/pace): the
 # standardized domain parameters the organizational cards publish in
 # EF.CardAccess, in the same RustCrypto family and elliptic-curve
-# version as bp384, with the same arithmetic-only feature set.
-p256 = { version = "0.14", default-features = false, features = ["arithmetic"] }
-p384 = { version = "0.14", default-features = false, features = ["arithmetic"] }
+# version as bp384. The CMS crate (crates/cms) verifies NIST P-256 and
+# P-384 ECDSA (`ecdsa`), and the SCS crate (crates/scs) adds P-256 key
+# agreement (`ecdh`) and JWS verification (`ecdsa`).
+p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "ecdsa"] }
+p384 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdsa"] }
+# Curve-generic RFC 6979 prehash signing for the CMS testkit over
+# caller-selected SHA-2 digests; already in Cargo.lock via p256.
+ecdsa = { version = "0.17", default-features = false, features = ["algorithm"] }
 # The curve-generic traits the PACE handshake is written against, the
 # one version bp384, p256 and p384 share.
 elliptic-curve = { version = "0.14", default-features = false, features = ["arithmetic", "sec1"] }
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+# The SCS transaction channel cipher (crates/scs): direct-encryption
+# A256GCM JOSE envelopes under the agreed key.
+# Without the default `getrandom` feature: the crate draws its own
+# IVs and never needs the cipher's RNG.
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 crypto-bigint = { version = "0.7", features = ["alloc", "zeroize"] }
 miniz_oxide = "0.9"
-curve25519-dalek = { version = "4.1", default-features = false, features = ["alloc", "zeroize"] }
+curve25519-dalek = { version = "5.1", default-features = false, features = ["alloc", "zeroize"] }
 getrandom = "0.4"
 hmac = "0.13"
 proc-macro2 = { version = "1", features = ["span-locations"] }
@@ -94,6 +98,9 @@ const-oid = { version = "0.10", default-features = false }
 spki = "0.8"
 # Typed X.509 Validity (notBefore/notAfter) decoding in cms::x509.
 x509-cert = { version = "0.3", default-features = false }
+# Constant-time canonical RFC 4648 Base64 codecs for SCS, document
+# signing and the CMS testkit; already in Cargo.lock via spki.
+base64ct = { version = "1", default-features = false, features = ["alloc"] }
 # Test-fixture hex decoding.
 hex = "0.4"
 # Real and effective user and group ids, read through a safe API, so
@@ -110,18 +117,23 @@ serde_json = "1"
 serde-saphyr = { version = "2", default-features = false, features = ["deserialize"] }
 # The Noise Protocol Framework handshakes and transport cipher for the
 # mandatory RAPP suite (crates/rapp); the protocol's security lives
-# here, transports are underlays. Default features drag the ring C
-# backend in through snow's std feature; the pure-Rust default resolver
-# is the only one in use, and the fixed-transcript corpus vectors prove
-# the trimmed build byte-identical.
-snow = { version = "0.10", default-features = false, features = ["default-resolver-crypto"] }
+# here, transports are underlays. Default features stay off so snow
+# provides only the Noise state machine while crates/rapp injects the
+# workspace's Curve25519, ChaCha20-Poly1305, SHA-512, and OS-RNG
+# primitives through a custom CryptoResolver; the fixed-transcript
+# corpus vectors prove the trimmed build byte-identical.
+snow = { version = "0.10", default-features = false }
 # Swift/Kotlin bindings for the RAPP engine, behind the optional
 # `bindings` feature only; platform apps consume the staticlib.
-uniffi = "0.32"
+uniffi = "0.33"
 syn = { version = "3", features = ["full", "visit"] }
 trybuild = "1"
 walkdir = "2"
 zeroize = { version = "1", features = ["zeroize_derive"] }
+
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+unused_workspace_dependencies = "deny"
 
 [workspace.lints.rust]
 missing_docs = "warn"
@@ -152,3 +164,7 @@ lto = "fat"
 overflow-checks = true
 panic = "abort"
 strip = "symbols"
+
+[patch.crates-io]
+# Use Askama's maintained TOML parser from upstream commit d47daf8.
+askama = { git = "https://github.com/askama-rs/askama.git", rev = "d47daf8767805c0c4dfb456145fc857bfd9c1d2c" }

@@ -43,6 +43,7 @@ use refineid_sign::{
 };
 
 /// A synthetic PIN 2, ASCII digits within the organizational bounds.
+// codeql[rust/hard-coded-cryptographic-value]: Synthetic test-only PIN 2 fixture.
 const SYNTHETIC_PIN2: &[u8] = b"246813";
 /// Digest filler byte for the fixtures.
 const DIGEST_FILL: u8 = 0x5A;
@@ -54,9 +55,9 @@ const INS_INDEX: usize = 1;
 /// Length of a header-only command: the counter-safe probe's shape.
 const HEADER_LENGTH: usize = 4;
 /// The lowest count the retry floor serves.
-const TRIES_AT_FLOOR: u8 = 3;
-/// The highest count the retry floor refuses.
-const TRIES_BELOW_FLOOR: u8 = 2;
+const TRIES_AT_FLOOR: u8 = 2;
+/// The highest count the retry floor refuses (the last try).
+const TRIES_BELOW_FLOOR: u8 = 1;
 
 fn pin2() -> Pin2 {
     Pin2::reconstruct(UnvalidatedSecret::from_owned_bytes(SYNTHETIC_PIN2.to_vec()))
@@ -102,7 +103,9 @@ fn select_esign_by_name_wire() -> Vec<u8> {
 fn qualified_mse_wire(alg: SignatureAlgRef) -> Vec<u8> {
     MseSet {
         alg_ref: alg,
-        key_ref: KeyRef::Sign.reference(SignScheme::Organizational),
+        key_ref: KeyRef::Sign
+            .reference(SignScheme::Organizational)
+            .expect("organizational qualified key has a reference"),
     }
     .into_apdu()
     .expect("MSE:Set encodes")

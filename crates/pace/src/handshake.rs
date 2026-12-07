@@ -46,8 +46,8 @@ use refineid_apdu::{
 };
 use refineid_auth::{
     FlooredCredential, ManageOutcome, PacePasswordKey, Pin1, Pin2, PinReferenceScheme, PinSlot,
-    PinStatus, Puk, RetryFloorRefusal, VerifyOutcome, check_retry_floor, counter_after_verify,
-    lowered_counter,
+    PinStatus, Puk, RetryFloorRefusal, VerifyOutcome, check_retry_floor, counter_after_unanswered,
+    counter_after_verify, lowered_counter,
 };
 use refineid_ber::{BerEncodeError, BerError, BerTag, BerTlv};
 use refineid_pkcs15::Pkcs15Error;
@@ -115,6 +115,7 @@ const SW_PASSWORD_DEACTIVATED: u16 = 0x6283;
 
 /// All-zero initialisation vector for the encrypted-nonce decryption
 /// (BSI TR-03110-3 section A.5.1.2).
+// codeql[rust/hard-coded-cryptographic-value]: BSI TR-03110-3 sA.5.1.2 mandates an all-zero IV for PACE encrypted-nonce decryption.
 pub(crate) const BSI_TR03110_ZERO_IV: [u8; AES_BLOCK] = [0_u8; AES_BLOCK];
 
 /// The longest encrypted nonce accepted. The chip chooses the nonce
@@ -237,6 +238,11 @@ impl OpenedByPin1 {
     pub(crate) const fn lower(&mut self, answer: ManageOutcome) {
         self.counter = lowered_counter(self.counter, answer);
     }
+
+    /// Record that a PIN 1 presentation received no authenticated answer.
+    pub(crate) const fn mark_unanswered(&mut self) {
+        self.counter = counter_after_unanswered(self.counter);
+    }
 }
 
 impl OpenedByPuk {
@@ -248,6 +254,11 @@ impl OpenedByPuk {
     /// Lower the record by the card's answer to a PUK presentation.
     pub(crate) const fn lower(&mut self, answer: ManageOutcome) {
         self.counter = lowered_counter(self.counter, answer);
+    }
+
+    /// Record that a PUK presentation received no authenticated answer.
+    pub(crate) const fn mark_unanswered(&mut self) {
+        self.counter = counter_after_unanswered(self.counter);
     }
 }
 
@@ -297,6 +308,11 @@ impl OpenedByPin2 {
     /// Lower the record by the card's answer to a PIN 2 change.
     pub(crate) const fn lower(&mut self, answer: ManageOutcome) {
         self.counter = lowered_counter(self.counter, answer);
+    }
+
+    /// Record that a PIN 2 presentation received no authenticated answer.
+    pub(crate) const fn mark_unanswered(&mut self) {
+        self.counter = counter_after_unanswered(self.counter);
     }
 
     /// Spend the session's PIN 2 presentation.
@@ -497,6 +513,7 @@ pub struct Ssc([u8; AES_BLOCK]);
 
 impl Ssc {
     /// The fresh-session counter, all zero.
+    // codeql[rust/hard-coded-cryptographic-value]: ICAO Doc 9303 / BSI TR-03110 mandates an all-zero initial send sequence counter.
     pub const INITIAL: Self = Self([0_u8; AES_BLOCK]);
 
     /// Step the counter by one, big-endian, wrapping at the block
@@ -535,7 +552,7 @@ pub enum PaceError<E> {
     /// domain parameter this crate implements.
     NoSupportedSuite,
     /// The retry floor refused the PIN or the PUK before any `GENERAL
-    /// AUTHENTICATE` was sent: the card reported two or one tries left,
+    /// AUTHENTICATE` was sent: the card reported one try left,
     /// or no readable counter.
     RetryFloor(RetryFloorRefusal),
     /// The card reports the PIN or PUK password deactivated (BSI
@@ -667,7 +684,7 @@ pub(crate) type ScalarSource<'a> = &'a mut dyn FnMut(&mut [u8]) -> Result<(), rn
 /// A wrong Card Access Number spends no counter and surfaces as a
 /// status-word or token-mismatch failure. A PIN or PUK password is
 /// checked against the retry floor before the first `GENERAL
-/// AUTHENTICATE`: at two or one tries left, or a deactivated credential,
+/// AUTHENTICATE`: at one try left, or a deactivated credential,
 /// nothing further is sent; at no tries left the handshake goes on and
 /// the card answers for itself. A wrong PIN surfaces
 /// as [`PaceError::WrongPin`] and a wrong PUK as [`PaceError::WrongPuk`],
@@ -1113,9 +1130,11 @@ mod tests {
     /// A synthetic PUK: eight ASCII digits, the PUK's shortest length.
     const PUK_TEXT: &[u8] = b"20481632";
     /// A synthetic nonce, one AES block of ASCII.
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test nonce fixture.
     const SYNTHETIC_NONCE: &[u8; NONCE_LEN] = b"synthetic nonce.";
     /// A synthetic nonce, two AES blocks of ASCII, as the organizational
     /// card sends.
+    // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test nonce fixture.
     const TWO_BLOCK_NONCE: &[u8; NONCE_LEN + NONCE_LEN] = b"a two-block synthetic nonce here";
     /// A nonce length that is not a whole number of AES blocks.
     const PART_BLOCK_NONCE_LEN: usize = 24;
@@ -1131,11 +1150,9 @@ mod tests {
     /// Exchanges when the handshake stops at MSE:Set AT.
     const EXCHANGES_THROUGH_MSE: usize = 1;
     /// Tries left the floor serves at its lowest.
-    const TRIES_AT_FLOOR: u8 = 3;
-    /// Tries left just below the floor.
-    const TRIES_BELOW_FLOOR: u8 = 2;
-    /// Tries left when the PIN is suspended (BSI TR-03110-3 section
-    /// B.14.1).
+    const TRIES_AT_FLOOR: u8 = 2;
+    /// Tries left when the PIN is suspended / at its last try (BSI
+    /// TR-03110-3 section B.14.1), refused by the retry floor.
     const TRIES_SUSPENDED: u8 = 1;
     /// Tries left after one wrong attempt.
     const TRIES_AFTER_ONE_WRONG: u8 = 4;
@@ -1698,6 +1715,7 @@ mod tests {
         type C = p256::NistP256;
         // The full-width nonce exceeds the P-256 order; split it as
         // high || low and recombine in the scalar field.
+        // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test boundary nonce fixture.
         let nonce = [u8::MAX; super::NONCE_MAX_LEN];
         let (high, low) = nonce.split_at(NONCE_LEN);
         let mut shift = Scalar::<C>::ONE;
@@ -1762,23 +1780,10 @@ mod tests {
     }
 
     #[test]
-    fn the_floor_serves_a_pin_at_three_tries_left() {
+    fn the_floor_serves_a_pin_at_two_tries_left() {
         let (exchanges, result) = pin1_run_with_mse_status(counter(TRIES_AT_FLOOR));
         assert!(result.is_ok());
         assert_eq!(exchanges, EXCHANGES_THROUGH_TOKENS);
-    }
-
-    #[test]
-    fn the_floor_refuses_two_tries_left_and_sends_nothing_further() {
-        let (exchanges, result) = pin1_run_with_mse_status(counter(TRIES_BELOW_FLOOR));
-        assert_eq!(exchanges, EXCHANGES_THROUGH_MSE);
-        assert!(matches!(
-            result,
-            Err(PaceError::RetryFloor(RetryFloorRefusal::TriesBelowFloor {
-                credential: FlooredCredential::Pin1,
-                remaining,
-            })) if remaining.get() == TRIES_BELOW_FLOOR
-        ));
     }
 
     #[test]
@@ -1829,7 +1834,7 @@ mod tests {
         let card_access = access(citizen_card_access());
         let suite = generic(PaceDomain::BrainpoolP384r1, &card_access);
         let mut card = HonestCard::<bp384::BrainpoolP384r1>::new(suite, PASSWORD_REF_CAN);
-        card.mse_status = counter(TRIES_BELOW_FLOOR);
+        card.mse_status = counter(TRIES_SUSPENDED);
         let can = can();
         let result = run(&mut card, &card_access, &Password::Can(&can));
         assert_eq!(card.exchanges, EXCHANGES_THROUGH_MSE);
@@ -1917,7 +1922,7 @@ mod tests {
     }
 
     #[test]
-    fn the_floor_serves_the_puk_at_three_tries_and_the_session_keeps_the_count() {
+    fn the_floor_serves_the_puk_at_two_tries_and_the_session_keeps_the_count() {
         let (card, result) = puk_run_with_mse_status(counter(TRIES_AT_FLOOR));
         assert_eq!(card.exchanges, EXCHANGES_THROUGH_TOKENS);
         assert!(matches!(
@@ -1927,18 +1932,16 @@ mod tests {
     }
 
     #[test]
-    fn the_floor_refuses_the_puk_at_two_and_one_tries_and_sends_nothing_further() {
-        for tries in [TRIES_BELOW_FLOOR, TRIES_SUSPENDED] {
-            let (card, result) = puk_run_with_mse_status(counter(tries));
-            assert_eq!(card.exchanges, EXCHANGES_THROUGH_MSE);
-            assert!(matches!(
-                result,
-                Err(PaceError::RetryFloor(RetryFloorRefusal::TriesBelowFloor {
-                    credential: FlooredCredential::Puk,
-                    remaining,
-                })) if remaining.get() == tries
-            ));
-        }
+    fn the_floor_refuses_the_puk_at_one_try_and_sends_nothing_further() {
+        let (card, result) = puk_run_with_mse_status(counter(TRIES_SUSPENDED));
+        assert_eq!(card.exchanges, EXCHANGES_THROUGH_MSE);
+        assert!(matches!(
+            result,
+            Err(PaceError::RetryFloor(RetryFloorRefusal::TriesBelowFloor {
+                credential: FlooredCredential::Puk,
+                remaining,
+            })) if remaining.get() == TRIES_SUSPENDED
+        ));
     }
 
     #[test]

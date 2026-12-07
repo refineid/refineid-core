@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! PKCS#15 file-system reads for FINEID cards.
+//! PKCS#15 file-system reads for FINEID and Estonian eID cards.
 //!
 //! The operations layer on any `refineid-apdu` transport as default
 //! trait methods and issue only replay-safe typed commands; certificate
@@ -21,18 +21,36 @@
 //! X.509 interpretation and reader discovery stay outside this crate.
 
 pub mod aod;
+pub mod directory;
+pub mod document_number;
 pub mod fs;
 pub mod token_info;
 pub mod token_serial;
 
 pub use aod::{
-    AuthenticationObjects, AuthenticationObjectsError, EF_AOD_FID, PasswordLengthRange,
-    PasswordObject,
+    AuthenticationObjects, AuthenticationObjectsError, AuthenticationObjectsRead, EF_AOD_FID,
+    PasswordFlags, PasswordLengthRange, PasswordObject,
 };
+pub use directory::{
+    ApplicationDirectory, ApplicationDirectoryEntry, ApplicationDirectoryRead, ApplicationLabel,
+    AuthenticationCredentialLookup, CertificateDirectory, CertificateDirectoryEntry,
+    CertificateDirectoryRead, CertificateRead, Credential, CredentialDirectory,
+    CredentialPairingError, DerCertificate, DirectoryLookup, DiscoveredAuthenticationProfile,
+    DiscoveredQualifiedSignatureProfile, EF_DIR_FID, EF_ODF_FID, ESTONIAN_EID_APPLICATION_LABEL,
+    EmptyApplicationLabel, FileContent, FileEnd, KeyReference, KeyUsageFlags, ObjectClass,
+    ObjectDirectory, ObjectDirectoryEntry, ObjectDirectoryLocation, ObjectDirectoryRead,
+    ObjectIdentifier, ObjectLabel, PathSlice, Pkcs15Path, PrivateKeyDirectory,
+    PrivateKeyDirectoryEntry, PrivateKeyDirectoryRead, QualifiedKeyReference,
+    QualifiedSignatureCredentialLookup,
+};
+pub use document_number::{DOCUMENT_NUMBER_CHARS, DocumentNumber, DocumentNumberError};
 pub use fs::{
-    CertSlot, DF_ESIGN_FID, EF_AUTH_CERT_ALT_FID, EF_AUTH_CERT_FID, EF_ISSUING_CA_ECC_FID,
-    EF_ROOT_CA_FID, EF_SIGN_CERT_ALT_FID, EF_SIGN_CERT_FID, EF_TOKEN_INFO_FID, ESIGN_AID,
-    PKCS15_AID, Pkcs15Error, Pkcs15Ops,
+    CertSlot, DF_ESIGN_FID, DF_ESTONIAN_AWP_FID, DF_ESTONIAN_PERSONAL_DATA_FID,
+    DF_ESTONIAN_QSCD_FID, EF_AUTH_CERT_ALT_FID, EF_AUTH_CERT_FID, EF_ESTONIAN_2025_AUTH_CERT_FID,
+    EF_ESTONIAN_2025_SIGN_CERT_FID, EF_ESTONIAN_DOCUMENT_NUMBER_FID,
+    EF_ESTONIAN_DOCUMENT_NUMBER_LEGACY_FID, EF_ISSUING_CA_ECC_FID, EF_ROOT_CA_FID,
+    EF_SIGN_CERT_ALT_FID, EF_SIGN_CERT_FID, EF_TOKEN_INFO_FID, ESIGN_AID, PKCS15_AID, Pkcs15Error,
+    Pkcs15Ops,
 };
 pub use refineid_x509::UnvalidatedCertificate;
 pub use token_info::TokenInfo;

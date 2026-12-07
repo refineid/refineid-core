@@ -30,7 +30,10 @@
 //! exists only where PIN 2 was presented for it, and only in the
 //! directory it lives in -- DF.ESIGN on the organizational card: from
 //! [`SignOps::unlock_qualified_key`], which enters that directory and
-//! sends VERIFY PIN 2 there, or from
+//! sends VERIFY PIN 2 there, from [`QualifiedSignSession::open`] paired
+//! with [`QualifiedSignSession::sign_once`] for split-call native ABIs
+//! that separate PIN authentication from signing while keeping the
+//! verified transport sealed against intervening commands, or from
 //! [`Pin2ChannelSignOps::qualified_key_after_pin2_pace`] on a secure
 //! channel PIN 2 itself opened, which enters the directory and sends no
 //! PIN at all. A channel the Card Access Number or PIN 1 opened has no
@@ -38,8 +41,8 @@
 //!
 //! The pre-hashed signing chains all fit the short-form command:
 //! RSASSA-PKCS1-v1_5 and RSASSA-PSS over SHA-256, SHA-384, or SHA-512
-//! for the RSA keys, and ECDSA over P-384 with SHA-256 or SHA-384 for the
-//! newer keys. PSS is a
+//! for the RSA keys, and ECDSA over P-256 (SHA-256) or P-384 (SHA-256
+//! or SHA-384) for the newer keys. PSS is a
 //! card-native scheme -- the card applies the padding from the digest, so
 //! the choreography is the pre-hashed chain with a different algorithm
 //! reference, not a host-encoded block.
@@ -58,7 +61,7 @@ use refineid_auth::{
     PinReferenceScheme, VerifyOutcome, check_retry_floor,
 };
 use refineid_pace::{OpenedByPin2, Pin2PresentationSpent, SmTransport};
-use refineid_pkcs15::{Pkcs15Error, Pkcs15Ops as _};
+use refineid_pkcs15::{KeyReference, Pkcs15Error, Pkcs15Ops as _, QualifiedKeyReference};
 use zeroize::Zeroizing;
 
 use commands::{
@@ -80,28 +83,44 @@ pub const KEY_REF_SIGN: u8 = 0x02;
 /// bit 8 over the object number (IAS-ECC v1.0.1 section 4.4); the global
 /// form names no key and the signature answers `6A88`.
 pub const ORG_QUALIFIED_KEY_REF: u8 = 0x82;
+/// Default EstEID 2025 qualified-signature key reference (`GED24035_015`
+/// section 8.3.4 / Annex C, `EF.PrKD`). Callers that have read `EF.PrKDF`
+/// should prefer [`SignOps::unlock_qualified_key_with_reference`] so
+/// re-keyed cards use their discovered key reference.
+pub const ESTONIAN_QUALIFIED_KEY_REF: u8 = 0x05;
 
 /// Which card family's signing chain and key numbering to drive.
 ///
-/// The citizen card loads the host digest with PSO:HASH and signs an
-/// empty PSO:CDS; the organizational card carries the digest inline in
-/// PSO:CDS and names its qualified key by the local reference. The family
-/// is resolved once - the auth crate's counter-safe probe settles it when
-/// a PIN is verified - and passed to the signing entry points.
+/// The citizen card and EstEID 2025 card load the host digest with
+/// PSO:HASH and sign an empty PSO:CDS; the organizational card carries
+/// the digest inline in PSO:CDS and names its qualified key by the local
+/// reference. On EstEID 2025, qualified signing checks the counter-safe
+/// `DF 2F` PIN 2 changed flag before verifying PIN 2 so initial-PIN-2
+/// cards fail cleanly without spending a try. The family is resolved
+/// once - the auth crate's counter-safe probe settles it when a PIN is
+/// verified - and passed to the signing entry points.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignScheme {
     /// FINEID S1 numbering and chain: the citizen cards.
     Citizen,
     /// FINEID S4 numbering and chain: the organizational cards.
     Organizational,
+    /// EstEID 2025 numbering and chain (`GED24035_015`) in the shared
+    /// PKCS#15 eID application: authentication key and
+    /// qualified-signature key (EF.PrKDF-discovered reference or the
+    /// default [`ESTONIAN_QUALIFIED_KEY_REF`]) over PSO:HASH plus an
+    /// empty PSO:CDS.
+    Estonian,
 }
 
 impl SignScheme {
     /// The credential numbering of the same card family.
-    const fn pin_numbering(self) -> PinReferenceScheme {
+    #[must_use]
+    pub const fn pin_numbering(self) -> PinReferenceScheme {
         match self {
             Self::Citizen => PinReferenceScheme::Citizen,
             Self::Organizational => PinReferenceScheme::Organizational,
+            Self::Estonian => PinReferenceScheme::Estonian,
         }
     }
 }
@@ -113,6 +132,7 @@ impl From<PinReferenceScheme> for SignScheme {
         match numbering {
             PinReferenceScheme::Citizen => Self::Citizen,
             PinReferenceScheme::Organizational => Self::Organizational,
+            PinReferenceScheme::Estonian => Self::Estonian,
         }
     }
 }
@@ -138,24 +158,24 @@ pub enum KeyRef {
 }
 
 impl KeyRef {
-    /// The card-side reference byte under the citizen numbering.
+    /// The card-side reference byte under `scheme`, or `None` when
+    /// `key` has no supported reference under `scheme`.
+    ///
+    /// The organizational qualified-signature key is local to DF.ESIGN
+    /// and named by [`ORG_QUALIFIED_KEY_REF`]. The EstEID 2025 default
+    /// qualified-signature key is [`ESTONIAN_QUALIFIED_KEY_REF`];
+    /// callers with a discovered EF.PrKDF [`KeyReference`] should pass
+    /// it to [`SignOps::unlock_qualified_key_with_reference`] so
+    /// re-keyed cards follow EF.PrKDF.
     #[must_use]
-    pub const fn as_byte(self) -> u8 {
-        match self {
-            Self::Auth => KEY_REF_AUTH,
-            Self::Sign => KEY_REF_SIGN,
-        }
-    }
-
-    /// The card-side reference byte under `scheme`. The organizational
-    /// qualified-signature key is local to DF.ESIGN and named by
-    /// [`ORG_QUALIFIED_KEY_REF`]; every other key keeps its own
-    /// reference.
-    #[must_use]
-    pub const fn reference(self, scheme: SignScheme) -> u8 {
+    pub const fn reference(self, scheme: SignScheme) -> Option<u8> {
         match (scheme, self) {
-            (SignScheme::Organizational, Self::Sign) => ORG_QUALIFIED_KEY_REF,
-            _ => self.as_byte(),
+            (SignScheme::Citizen, Self::Auth) => Some(KEY_REF_AUTH),
+            (SignScheme::Citizen, Self::Sign) => Some(KEY_REF_SIGN),
+            (SignScheme::Organizational, Self::Auth) => Some(KEY_REF_AUTH),
+            (SignScheme::Organizational, Self::Sign) => Some(ORG_QUALIFIED_KEY_REF),
+            (SignScheme::Estonian, Self::Auth) => Some(KEY_REF_AUTH),
+            (SignScheme::Estonian, Self::Sign) => Some(ESTONIAN_QUALIFIED_KEY_REF),
         }
     }
 }
@@ -172,6 +192,14 @@ pub enum SignError<E> {
     /// A command could not be assembled; unreachable for the fixed
     /// signing bodies, kept fail-closed.
     Command(CommandDataError),
+    /// The requested key reference is not supported under `scheme`;
+    /// refused before transmitting any APDU.
+    UnsupportedKey {
+        /// Signing family resolved for the card.
+        scheme: SignScheme,
+        /// The key reference that cannot be addressed under `scheme`.
+        key: KeyRef,
+    },
     /// The card returned a signature of an unexpected length for the
     /// selected algorithm.
     UnexpectedSignatureLength {
@@ -189,6 +217,9 @@ impl<E: core::fmt::Display> core::fmt::Display for SignError<E> {
             Self::Outcome(outcome) => write!(f, "sign transport state: {outcome}"),
             Self::Status(stage, sw) => write!(f, "sign {stage}: card returned {sw}"),
             Self::Command(e) => write!(f, "sign command: {e}"),
+            Self::UnsupportedKey { scheme, key } => {
+                write!(f, "sign: key {key:?} is not supported under {scheme:?}")
+            }
             Self::UnexpectedSignatureLength { got, expected } => {
                 write!(
                     f,
@@ -213,6 +244,14 @@ impl<E> From<container::SignatureLengthError> for SignError<E> {
 /// Why the qualified-signature key was not made ready to sign.
 #[derive(Debug)]
 pub enum QualifiedUnlockError<E> {
+    /// Qualified signing is not supported for this card family; nothing
+    /// was sent to the card.
+    UnsupportedScheme(SignScheme),
+    /// The card requires changing its initial Signature PIN 2 before
+    /// qualified signing is allowed (EstEID 2025, `GED24035_015`
+    /// sections 3.1, 7.8.1 and 8.3.4: `DF 2F == 00`); PIN 2 was not
+    /// verified and no retry was spent.
+    Pin2ChangeRequired,
     /// DF.ESIGN could not be made current; PIN 2 was not sent.
     Directory(Pkcs15Error<E>),
     /// VERIFY PIN 2 failed in transport or assembly.
@@ -224,6 +263,12 @@ pub enum QualifiedUnlockError<E> {
 impl<E: core::fmt::Display> core::fmt::Display for QualifiedUnlockError<E> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::UnsupportedScheme(scheme) => {
+                write!(f, "qualified signing is not supported under {scheme:?}")
+            }
+            Self::Pin2ChangeRequired => {
+                f.write_str("Signature PIN 2 must be changed before signing documents")
+            }
             Self::Directory(e) => write!(f, "select DF.ESIGN: {e}"),
             Self::Verify(e) => write!(f, "VERIFY Signature PIN 2: {e}"),
             Self::PinRefused(outcome) => write!(f, "the card refused Signature PIN 2: {outcome:?}"),
@@ -234,6 +279,165 @@ impl<E: core::fmt::Display> core::fmt::Display for QualifiedUnlockError<E> {
 impl<E: core::fmt::Debug + core::fmt::Display + 'static> core::error::Error
     for QualifiedUnlockError<E>
 {
+}
+
+/// Verify Signature PIN 2 in the directory the qualified-signature key lives
+/// in. On EstEID 2025, `verify_pin2_with_scheme` enforces both the retry
+/// floor and the counter-safe `DF 2F` initial-PIN-2 requirement before
+/// transmitting any VERIFY credential APDU.
+fn verify_qualified_in_place<T: CardTransport>(
+    transport: &mut T,
+    scheme: SignScheme,
+    pin: Pin2,
+) -> Result<(), QualifiedUnlockError<T::Error>> {
+    if scheme == SignScheme::Organizational {
+        transport
+            .select_esign_directory()
+            .map_err(QualifiedUnlockError::Directory)?;
+    }
+    let outcome = transport
+        .verify_pin2_with_scheme(scheme.pin_numbering(), pin)
+        .map_err(|error| match error {
+            AuthError::Pin2ChangeRequired => QualifiedUnlockError::Pin2ChangeRequired,
+            other => QualifiedUnlockError::Verify(other),
+        })?;
+    match outcome {
+        VerifyOutcome::Ok => Ok(()),
+        refused @ (VerifyOutcome::WrongPin { .. }
+        | VerifyOutcome::Locked
+        | VerifyOutcome::Other(_)) => Err(QualifiedUnlockError::PinRefused(refused)),
+    }
+}
+
+/// A card transport that owns a single-use, session-bound Signature PIN 2
+/// verification in the directory its qualified-signature key lives in
+/// (`DF.ESIGN` on the organizational card).
+///
+/// Constructed only by [`QualifiedSignSession::open`] or
+/// [`QualifiedSignSession::open_with_reference`] after a card-accepted
+/// VERIFY of PIN 2. While this session exists it owns the transport
+/// exclusively and exposes no accessor to `T` and no [`CardTransport`]
+/// implementation, so no caller can send commands through it, clone an
+/// inner transport out of it, or redeem the verification against a
+/// different transport. The transport provider remains responsible for
+/// holding exclusive access to the underlying card session (no aliased
+/// handles or out-of-band commands) across both calls.
+///
+/// Neither `Clone` nor `Copy`. Calling [`Self::sign_once`] consumes the
+/// session, drives at most one qualified signature on that verified
+/// transport, and hands the transport back alongside the signing result.
+/// Calling [`Self::into_transport`] releases only this Rust capability and
+/// returns the transport without sending any deauthentication or reset
+/// command to the card.
+///
+/// Intended for split-call native ABIs such as the Windows Card Module,
+/// where PIN 2 authentication and signing arrive as separate FFI calls on
+/// the same card session. Callers that can keep the transport borrowed
+/// across VERIFY and signing should prefer [`SignOps::unlock_qualified_key`].
+#[must_use = "a qualified sign session holds a verified transport until signed or returned"]
+pub struct QualifiedSignSession<T: CardTransport> {
+    transport: T,
+    scheme: SignScheme,
+    key: KeyTarget,
+}
+
+impl<T: CardTransport> QualifiedSignSession<T> {
+    /// VERIFY PIN 2 where the qualified-signature key lives and seal the
+    /// verified transport into a single-use [`QualifiedSignSession`].
+    ///
+    /// On the organizational card this selects DF.ESIGN by name from the MF
+    /// before probing and verifying PIN 2; on the citizen card it verifies
+    /// PIN 2 in the current context; on [`SignScheme::Estonian`] it checks
+    /// the counter-safe `DF 2F` PIN-changed flag first (failing with
+    /// [`QualifiedUnlockError::Pin2ChangeRequired`] without verifying PIN 2
+    /// when initial PIN 2 is unchanged) and then probes and verifies PIN 2
+    /// in the shared PKCS#15 eID application.
+    ///
+    /// On any failure the caller receives the original `transport` back
+    /// paired with the [`QualifiedUnlockError`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `(transport, error)` with the same [`QualifiedUnlockError`]
+    /// variants as [`SignOps::unlock_qualified_key`].
+    pub fn open(
+        mut transport: T,
+        scheme: SignScheme,
+        pin: Pin2,
+    ) -> Result<Self, (T, QualifiedUnlockError<T::Error>)> {
+        if let Err(error) = verify_qualified_in_place(&mut transport, scheme, pin) {
+            return Err((transport, error));
+        }
+        Ok(Self {
+            transport,
+            scheme,
+            key: KeyTarget::Fixed(KeyRef::Sign),
+        })
+    }
+
+    /// As [`Self::open`], targeting an EF.PrKDF-discovered
+    /// [`QualifiedKeyReference`] instead of the default scheme reference
+    /// (supporting re-keyed cards such as EstEID 2025 while rejecting
+    /// authentication key references at compile time).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn open_with_reference(
+        mut transport: T,
+        scheme: SignScheme,
+        key_reference: QualifiedKeyReference,
+        pin: Pin2,
+    ) -> Result<Self, (T, QualifiedUnlockError<T::Error>)> {
+        if let Err(error) = verify_qualified_in_place(&mut transport, scheme, pin) {
+            return Err((transport, error));
+        }
+        Ok(Self {
+            transport,
+            scheme,
+            key: KeyTarget::Directory(key_reference.key_reference()),
+        })
+    }
+
+    /// The signing family under which Signature PIN 2 was verified.
+    #[must_use]
+    pub fn scheme(&self) -> SignScheme {
+        self.scheme
+    }
+
+    /// Consume this session, run `sign` with the single-use qualified
+    /// [`SigningKey`] on the verified transport, and return the transport
+    /// alongside the closure's result.
+    pub fn sign_once<R>(mut self, sign: impl FnOnce(SigningKey<'_, T>) -> R) -> (T, R) {
+        let key = SigningKey {
+            transport: &mut self.transport,
+            scheme: self.scheme,
+            key: self.key,
+        };
+        let result = sign(key);
+        (self.transport, result)
+    }
+
+    /// Release this Rust-side qualified-signing capability and return the
+    /// underlying transport.
+    ///
+    /// This sends no APDU to the card: card-side PIN 2 authorization may
+    /// remain active until the card is reset, re-selected, or otherwise
+    /// deauthenticated. Callers implementing an ABI deauthentication entry
+    /// point must explicitly clear or reset card-side authorization on the
+    /// returned transport when required.
+    #[must_use]
+    pub fn into_transport(self) -> T {
+        self.transport
+    }
+}
+
+impl<T: CardTransport> core::fmt::Debug for QualifiedSignSession<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("QualifiedSignSession")
+            .field("scheme", &self.scheme)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why the qualified-signature key was not made ready on a secure channel
@@ -306,7 +510,7 @@ pub trait Pin2ChannelSignOps: CardTransport + Sized {
     /// VERIFY over secure messaging with a counter, so the retry floor
     /// is applied to the channel's own record of PIN 2's counter
     /// (`refineid_auth::Pin2PaceChannel`) and no probe is sent: refused
-    /// at two or one tries left or an unknown record before any command,
+    /// at one try left or an unknown record before any command,
     /// sent otherwise. DF.ESIGN is then made current, as
     /// [`SignOps::unlock_qualified_key`] does; the card's answer settles
     /// the record. On a plain transport, [`SignOps::unlock_qualified_key`]
@@ -336,7 +540,7 @@ impl<T: CardTransport> Pin2ChannelSignOps for SmTransport<T, OpenedByPin2> {
         Ok(SigningKey {
             transport: self,
             scheme: SignScheme::Organizational,
-            key: KeyRef::Sign,
+            key: KeyTarget::Fixed(KeyRef::Sign),
         })
     }
 
@@ -358,7 +562,7 @@ impl<T: CardTransport> Pin2ChannelSignOps for SmTransport<T, OpenedByPin2> {
             VerifyOutcome::Ok => Ok(SigningKey {
                 transport: self,
                 scheme: SignScheme::Organizational,
-                key: KeyRef::Sign,
+                key: KeyTarget::Fixed(KeyRef::Sign),
             }),
             refused @ (VerifyOutcome::WrongPin { .. }
             | VerifyOutcome::Locked
@@ -391,7 +595,29 @@ pub trait SignOps: CardTransport {
         SigningKey {
             transport: self,
             scheme,
-            key: KeyRef::Auth,
+            key: KeyTarget::Fixed(KeyRef::Auth),
+        }
+    }
+
+    /// The authentication key identified by a card's EF.PrKDF
+    /// [`KeyReference`], ready to sign one digest.
+    ///
+    /// PIN 1 must already be verified in the card session. Taking the
+    /// typed [`KeyReference`] parsed from EF.PrKDF rather than a bare
+    /// byte lets MSE:SET follow re-keyed cards and future generations
+    /// without hardcoded key references.
+    fn authentication_key_with_reference(
+        &mut self,
+        scheme: SignScheme,
+        key_reference: KeyReference,
+    ) -> SigningKey<'_, Self>
+    where
+        Self: Sized,
+    {
+        SigningKey {
+            transport: self,
+            scheme,
+            key: KeyTarget::Directory(key_reference),
         }
     }
 
@@ -403,8 +629,12 @@ pub trait SignOps: CardTransport {
     /// PIN SIG"; IAS-ECC v1.0.1 section 4.4 for the local key
     /// reference), and the card answers `6A88` to the signature unless
     /// DF.ESIGN is the current DF. So this selects DF.ESIGN by name from
-    /// the MF first and only then sends PIN 2. The citizen card is sent
-    /// PIN 2 in the context the caller selected, as before.
+    /// the MF first and only then sends PIN 2. On EstEID 2025, this first
+    /// checks the counter-safe `DF 2F` PIN-changed flag (`GED24035_015`
+    /// section 8.3.4) and refuses with
+    /// [`QualifiedUnlockError::Pin2ChangeRequired`] before verifying PIN 2
+    /// when initial PIN 2 has not been changed yet. Citizen and EstEID
+    /// 2025 cards verify PIN 2 in the PKCS#15 application context.
     ///
     /// The returned key borrows the transport exclusively, so no command
     /// can move the card out of that context between the VERIFY and the
@@ -418,6 +648,8 @@ pub trait SignOps: CardTransport {
     ///
     /// # Errors
     ///
+    /// [`QualifiedUnlockError::Pin2ChangeRequired`] on EstEID 2025 when
+    /// initial PIN 2 has not yet been changed (PIN 2 is not verified),
     /// [`QualifiedUnlockError::Directory`] when DF.ESIGN cannot be made
     /// current (PIN 2 is not sent), [`QualifiedUnlockError::Verify`] on a
     /// VERIFY transport failure or a retry-floor refusal
@@ -431,23 +663,38 @@ pub trait SignOps: CardTransport {
     where
         Self: Sized,
     {
-        if scheme == SignScheme::Organizational {
-            self.select_esign_directory()
-                .map_err(QualifiedUnlockError::Directory)?;
-        }
-        let outcome = self
-            .verify_pin2_with_scheme(scheme.pin_numbering(), pin)
-            .map_err(QualifiedUnlockError::Verify)?;
-        match outcome {
-            VerifyOutcome::Ok => Ok(SigningKey {
-                transport: self,
-                scheme,
-                key: KeyRef::Sign,
-            }),
-            refused @ (VerifyOutcome::WrongPin { .. }
-            | VerifyOutcome::Locked
-            | VerifyOutcome::Other(_)) => Err(QualifiedUnlockError::PinRefused(refused)),
-        }
+        verify_qualified_in_place(self, scheme, pin)?;
+        Ok(SigningKey {
+            transport: self,
+            scheme,
+            key: KeyTarget::Fixed(KeyRef::Sign),
+        })
+    }
+
+    /// As [`SignOps::unlock_qualified_key`], targeting an
+    /// EF.PrKDF-discovered [`QualifiedKeyReference`] so re-keyed cards
+    /// (such as EstEID 2025) pass their live directory key reference to
+    /// MSE:SET while rejecting authentication key references at compile
+    /// time.
+    ///
+    /// # Errors
+    ///
+    /// As [`SignOps::unlock_qualified_key`].
+    fn unlock_qualified_key_with_reference(
+        &mut self,
+        scheme: SignScheme,
+        key_reference: QualifiedKeyReference,
+        pin: Pin2,
+    ) -> Result<SigningKey<'_, Self>, QualifiedUnlockError<Self::Error>>
+    where
+        Self: Sized,
+    {
+        verify_qualified_in_place(self, scheme, pin)?;
+        Ok(SigningKey {
+            transport: self,
+            scheme,
+            key: KeyTarget::Directory(key_reference.key_reference()),
+        })
     }
 
     /// Decipher an RSA cryptogram with a card private key, returning the
@@ -463,8 +710,10 @@ pub trait SignOps: CardTransport {
     ///
     /// # Errors
     ///
-    /// Transport failures, a state transition, or a non-success status
-    /// word at MSE:SET or any chained PSO:DECIPHER command.
+    /// [`SignError::UnsupportedKey`] when `key` has no supported RSA
+    /// decipher reference under `scheme` (nothing is sent), transport
+    /// failures, a state transition, or a non-success status word at
+    /// MSE:SET or any chained PSO:DECIPHER command.
     fn decipher_rsa(
         &mut self,
         scheme: SignScheme,
@@ -475,9 +724,15 @@ pub trait SignOps: CardTransport {
     where
         Self: Sized,
     {
+        if scheme == SignScheme::Estonian && key == KeyRef::Sign {
+            return Err(SignError::UnsupportedKey { scheme, key });
+        }
+        let key_ref = key
+            .reference(scheme)
+            .ok_or(SignError::UnsupportedKey { scheme, key })?;
         let mse = MseSetCt {
             alg_ref: algorithm,
-            key_ref: key.reference(scheme),
+            key_ref,
         }
         .into_apdu()
         .map_err(SignError::Command)?;
@@ -528,11 +783,23 @@ pub trait SignOps: CardTransport {
 
 impl<T: CardTransport + ?Sized> SignOps for T {}
 
+/// How [`SigningKey`] identifies the key reference passed to MSE:SET.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyTarget {
+    /// Fixed FINEID or default EstEID 2025 authentication or
+    /// qualified-signature key role.
+    Fixed(KeyRef),
+    /// Key reference discovered from the card's EF.PrKDF.
+    Directory(KeyReference),
+}
+
 /// A card private key ready to sign one digest: the transport, borrowed
 /// exclusively, with the card in the context the key is reached from.
 ///
-/// Obtained from [`SignOps::authentication_key`] or, for the qualified
-/// key, from [`SignOps::unlock_qualified_key`] or
+/// Obtained from [`SignOps::authentication_key`],
+/// [`SignOps::authentication_key_with_reference`], or, for the
+/// qualified key, from [`SignOps::unlock_qualified_key`],
+/// [`QualifiedSignSession::sign_once`], or
 /// [`Pin2ChannelSignOps::qualified_key_after_pin2_pace`] -- there is no
 /// other constructor, so the qualified key cannot be named without PIN 2
 /// presented for it, by VERIFY or by the PACE that opened the channel,
@@ -542,7 +809,7 @@ impl<T: CardTransport + ?Sized> SignOps for T {}
 pub struct SigningKey<'t, T: CardTransport> {
     transport: &'t mut T,
     scheme: SignScheme,
-    key: KeyRef,
+    key: KeyTarget,
 }
 
 impl<T: CardTransport> core::fmt::Debug for SigningKey<'_, T> {
@@ -689,6 +956,25 @@ impl<T: CardTransport> SigningKey<'_, T> {
         Ok(Signature::from_card_bytes(bytes)?)
     }
 
+    /// Sign a SHA-256 digest with a P-256 key, returning the raw ECDSA
+    /// `r || s` signature.
+    ///
+    /// # Errors
+    ///
+    /// Any stage failure, or a signature length other than
+    /// [`ECDSA_P256_SIG_BYTES`].
+    pub fn sign_prehashed_sha256_ecdsa_p256(
+        self,
+        digest: [u8; SHA256_LEN],
+    ) -> Result<Signature<EcdsaP256>, SignError<T::Error>> {
+        let bytes = self.drive_chain(
+            SignatureAlgRef::SHA256_ECDSA,
+            ExternalHashValue::Sha256(digest),
+            expected_length_le(ECDSA_P256_SIG_BYTES),
+        )?;
+        Ok(Signature::from_card_bytes(bytes)?)
+    }
+
     /// Sign a SHA-256 digest with a P-384 key, returning the raw ECDSA
     /// `r || s` signature.
     ///
@@ -734,23 +1020,30 @@ impl<T: CardTransport> SigningKey<'_, T> {
 
     /// Drive the resolved signing chain end to end and return the raw
     /// signature bytes: MSE:Set, then either PSO:HASH plus an empty
-    /// PSO:CDS (citizen) or a single inline-digest PSO:CDS
-    /// (organizational).
+    /// PSO:CDS (citizen and EstEID 2025) or a single inline-digest
+    /// PSO:CDS (organizational).
     fn drive_chain(
         self,
         alg_ref: SignatureAlgRef,
         hash: ExternalHashValue,
         le: u8,
     ) -> Result<Vec<u8>, SignError<T::Error>> {
-        let mse = MseSet {
-            alg_ref,
-            key_ref: self.key.reference(self.scheme),
-        }
-        .into_apdu()
-        .map_err(SignError::Command)?;
+        let key_ref = match self.key {
+            KeyTarget::Fixed(key) => {
+                key.reference(self.scheme)
+                    .ok_or(SignError::UnsupportedKey {
+                        scheme: self.scheme,
+                        key,
+                    })?
+            }
+            KeyTarget::Directory(reference) => reference.as_u8(),
+        };
+        let mse = MseSet { alg_ref, key_ref }
+            .into_apdu()
+            .map_err(SignError::Command)?;
         self.transport.exchange(&mse, "MSE:Set")?;
         let signature = match self.scheme {
-            SignScheme::Citizen => {
+            SignScheme::Citizen | SignScheme::Estonian => {
                 let load = PsoHashExternal { hash }
                     .into_apdu()
                     .map_err(SignError::Command)?;
@@ -762,5 +1055,190 @@ impl<T: CardTransport> SigningKey<'_, T> {
                 .map_err(SignError::Command)?,
         };
         Ok(self.transport.exchange(&signature, "PSO:CDS")?.body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use refineid_apdu::{
+        CardTransport, CommandApdu, CredentialCommand, ResponseApdu, StatusWord, TransportOutcome,
+    };
+    use refineid_pkcs15::{FileContent, FileEnd, PrivateKeyDirectory, PrivateKeyDirectoryRead};
+
+    use super::{
+        ECDSA_P384_SIG_BYTES, KeyRef, KeyTarget, QualifiedSignSession, SHA384_LEN, SignOps,
+        SignScheme, SigningKey,
+    };
+    use crate::commands::{MseSet, SignatureAlgRef};
+
+    const REKEYED_AUTH_KEY_REF: u8 = 0x03;
+    /// DER-encoded PKCS#15 PrivateECKey (`[0]` constructed) entry:
+    /// empty CommonObjectAttributes, CommonKeyAttributes with
+    /// `id = [11]`, `usage = sign | derive`, `keyReference = 03`,
+    /// and empty typeAttributes path.
+    const REKEYED_PRKDF_DER: &[u8] = &[
+        0xA0,
+        0x17,
+        0x30,
+        0x00,
+        0x30,
+        0x0B,
+        0x04,
+        0x01,
+        0x11,
+        0x03,
+        0x03,
+        0x07,
+        0x20,
+        0x80,
+        0x02,
+        0x01,
+        REKEYED_AUTH_KEY_REF,
+        0xA1,
+        0x06,
+        0x30,
+        0x04,
+        0x30,
+        0x02,
+        0x04,
+        0x00,
+    ];
+    const SIG_FILL: u8 = 0x5A;
+
+    #[derive(Clone, Copy)]
+    struct NeverTransmitting;
+
+    impl CardTransport for NeverTransmitting {
+        type Error = &'static str;
+
+        fn transmit(&mut self, _command: &CommandApdu) -> Result<TransportOutcome, Self::Error> {
+            Err("unexpected plain APDU")
+        }
+
+        fn transmit_credential(
+            &mut self,
+            _command: CredentialCommand,
+        ) -> Result<TransportOutcome, Self::Error> {
+            Err("unexpected credential APDU")
+        }
+    }
+
+    struct RecordingSignCard {
+        commands: Vec<Vec<u8>>,
+        signature: Vec<u8>,
+    }
+
+    impl CardTransport for RecordingSignCard {
+        type Error = &'static str;
+
+        fn transmit(&mut self, command: &CommandApdu) -> Result<TransportOutcome, Self::Error> {
+            self.commands.push(command.as_bytes().to_vec());
+            let [sw1, sw2] = StatusWord::Success.as_u16().to_be_bytes();
+            let body = if self.commands.len() == THREE_COMMANDS {
+                self.signature.clone()
+            } else {
+                Vec::new()
+            };
+            Ok(TransportOutcome::Response(ResponseApdu { body, sw1, sw2 }))
+        }
+
+        fn transmit_credential(
+            &mut self,
+            _command: CredentialCommand,
+        ) -> Result<TransportOutcome, Self::Error> {
+            Err("unexpected credential APDU")
+        }
+    }
+
+    const THREE_COMMANDS: usize = 3;
+
+    #[test]
+    fn drive_chain_drives_estonian_qualified_key_with_default_reference() {
+        let mut card = RecordingSignCard {
+            commands: Vec::new(),
+            signature: vec![SIG_FILL; ECDSA_P384_SIG_BYTES],
+        };
+        let key = SigningKey {
+            transport: &mut card,
+            scheme: SignScheme::Estonian,
+            key: KeyTarget::Fixed(KeyRef::Sign),
+        };
+        let sig = key
+            .sign_prehashed_sha384_ecdsa([SIG_FILL; SHA384_LEN])
+            .expect("EstEID 2025 qualified key signs over PSO:HASH and PSO:CDS");
+        assert_eq!(sig.as_bytes().len(), ECDSA_P384_SIG_BYTES);
+        assert_eq!(card.commands.len(), THREE_COMMANDS);
+        let expected_mse = MseSet {
+            alg_ref: SignatureAlgRef::SHA384_ECDSA,
+            key_ref: super::ESTONIAN_QUALIFIED_KEY_REF,
+        }
+        .into_apdu()
+        .expect("MSE encodes");
+        assert_eq!(card.commands[0], expected_mse.as_bytes());
+    }
+
+    #[test]
+    fn authentication_key_with_reference_passes_discovered_key_reference_to_mse_set() {
+        let prkdf = match PrivateKeyDirectory::of(FileContent::from_read(
+            REKEYED_PRKDF_DER.to_vec(),
+            FileEnd::Confirmed,
+        )) {
+            PrivateKeyDirectoryRead::Parsed(prkdf) => Some(prkdf),
+            PrivateKeyDirectoryRead::Incomplete | PrivateKeyDirectoryRead::Malformed => None,
+        }
+        .expect("PrKDF fixture must parse");
+        let discovered = prkdf.entries()[0]
+            .key_reference()
+            .expect("PrKDF fixture carries key reference");
+        assert_eq!(discovered.as_u8(), REKEYED_AUTH_KEY_REF);
+
+        let mut card = RecordingSignCard {
+            commands: Vec::new(),
+            signature: vec![SIG_FILL; ECDSA_P384_SIG_BYTES],
+        };
+        let sig = card
+            .authentication_key_with_reference(SignScheme::Estonian, discovered)
+            .sign_prehashed_sha384_ecdsa([SIG_FILL; SHA384_LEN])
+            .expect("re-keyed Estonian signing succeeds");
+        assert_eq!(sig.as_bytes().len(), ECDSA_P384_SIG_BYTES);
+        assert_eq!(card.commands.len(), THREE_COMMANDS);
+        let expected_mse = MseSet {
+            alg_ref: SignatureAlgRef::SHA384_ECDSA,
+            key_ref: REKEYED_AUTH_KEY_REF,
+        }
+        .into_apdu()
+        .expect("MSE encodes");
+        assert_eq!(card.commands[0], expected_mse.as_bytes());
+    }
+
+    #[test]
+    fn qualified_sign_session_is_neither_clone_nor_copy_nor_card_transport() {
+        trait AmbiguousIfImplemented<Disambiguator, Marker> {
+            fn marker() {}
+        }
+
+        impl<T: ?Sized, Marker> AmbiguousIfImplemented<(), Marker> for T {}
+
+        struct CloneMarker;
+        impl<T: Clone> AmbiguousIfImplemented<bool, CloneMarker> for T {}
+
+        struct CopyMarker;
+        impl<T: Copy> AmbiguousIfImplemented<bool, CopyMarker> for T {}
+
+        struct TransportMarker;
+        impl<T: CardTransport> AmbiguousIfImplemented<bool, TransportMarker> for T {}
+
+        let _ = <QualifiedSignSession<NeverTransmitting> as AmbiguousIfImplemented<
+            _,
+            CloneMarker,
+        >>::marker;
+        let _ = <QualifiedSignSession<NeverTransmitting> as AmbiguousIfImplemented<
+            _,
+            CopyMarker,
+        >>::marker;
+        let _ = <QualifiedSignSession<NeverTransmitting> as AmbiguousIfImplemented<
+            _,
+            TransportMarker,
+        >>::marker;
     }
 }

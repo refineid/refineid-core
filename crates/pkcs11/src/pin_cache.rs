@@ -19,35 +19,36 @@
 //! without asking again. This is the PIN1 exception of the credential
 //! custody contract (`doc/security/credential-custody.md`): the value
 //! lives only in this process's memory, from the first card-confirmed
-//! success until an invalidation event, with no idle window or countdown.
-//! It is held only under a pristine retry counter, or PIN1 standing
-//! verified, which proves one; a login under any other counter bridges to
-//! the one operation that follows and no further ([`PIN1_LOGIN_BRIDGE`]).
+//! success until an invalidation event, with no idle window, countdown,
+//! or one-use login bridge. An accepted `VERIFY` restores the card's
+//! PIN1 retry counter to its profile's retry limit (five on FINEID per
+//! FINEID S1 v4.2 section 3.5, three on Estonian eID), and every later
+//! checkout requires the live probe to report that profile's pristine
+//! retry counter or PIN1 verified in session.
 //!
 //! The value is bound to one stay of one card in its reader: the token
-//! serial the card reported and the reader's card insertion and removal
-//! count ([`refineid_pcsc::ReaderInfo::card_events`]), both read in the
-//! card session that accepted it. A checkout that reads another serial
-//! or another count destroys it, as removal does.
+//! serial the card reported, the reader's card insertion and removal
+//! count ([`refineid_pcsc::ReaderInfo::card_events`]), and the card's
+//! [`PinReferenceScheme`], all read in the card session that accepted it.
+//! A checkout that reads another serial, another count, or another scheme
+//! destroys it, as removal does.
 //!
 //! Use is destructive checkout. [`PinSafetyCache::checkout_pin1`] takes
 //! the value out under the retry counter the card reports;
 //! [`CheckedOutPin1::settle_verify`] settles it by the card's answer to
 //! the VERIFY that carried it, and an accepted value is settled again by
 //! what became of the card in the operation it authorized
-//! ([`AcceptedPin1::settle_operation`]). Only a held value the card
-//! accepted, or a VERIFY the card left unanswered, puts it back. Every
-//! other ending destroys it, dropping the checkout included. PIN2 never
-//! enters this cache.
+//! ([`AcceptedPin1::settle_operation`]). Only a value the card accepted,
+//! or a VERIFY the card left unanswered, puts it back. Every other
+//! ending destroys it, dropping the checkout included. PIN2 never enters
+//! this cache.
 
-use core::time::Duration;
 use std::sync::{Arc, Weak};
-use std::time::Instant;
 
 use refineid_apdu::{TransportErrorExt, TransportErrorKind, TransportOutcome};
 use refineid_auth::{
-    AuthError, Pin1, PinStatus, UnvalidatedSecret, VerifyOutcome,
-    pin1_status_permits_reusable_cache,
+    AuthError, CardPinParameters, Pin1, PinReferenceScheme, PinStatus, UnvalidatedSecret,
+    VerifyOutcome, pin1_status_permits_reusable_cache,
 };
 use refineid_pkcs15::TokenSerial;
 use refineid_sign::SignError;
@@ -55,27 +56,17 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::pin::PinBytes;
 
-/// How long a PIN1 that `C_Login` staged under a retry counter below
-/// pristine stays available to the one operation that follows.
+/// Credential-parameter binding for a held positive PIN1 entry.
 ///
-/// PKCS#11 takes the PIN in `C_Login` and the operation in a later
-/// `C_Sign`. A counter below pristine forbids holding the PIN, so such a
-/// login only bridges that gap: the staged value serves one checkout and
-/// is spent by it, or is destroyed when this bridge runs out, whichever
-/// comes first.
-pub const PIN1_LOGIN_BRIDGE: Duration = Duration::from_secs(30);
-
-/// How a positive PIN1 entry is kept.
+/// FINEID cards bind to their resolved [`PinReferenceScheme`];
+/// ISO/IEC 7816-15 directory-discovered cards bind to the exact
+/// [`CardPinParameters`] (scheme, `pwdReference`, length range,
+/// `storedLength`, and `padChar`), so a PIN accepted under one EF.AOD
+/// wire encoding can never be replayed under another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pin1Retention {
-    /// Held until an invalidation event, and returned after each use the
-    /// card accepted or left unanswered.
-    Held,
-    /// The one-use bridge of [`PIN1_LOGIN_BRIDGE`], staged at `staged_at`.
-    Bridge {
-        /// When `C_Login` staged the value.
-        staged_at: Instant,
-    },
+enum PinCacheBinding {
+    Scheme(PinReferenceScheme),
+    Parameters(CardPinParameters),
 }
 
 struct CachedPin1 {
@@ -83,16 +74,18 @@ struct CachedPin1 {
     /// The reader's card insertion and removal count when the card
     /// accepted the value.
     card_events: u32,
+    /// The credential scheme or exact EF.AOD parameters under which
+    /// the card accepted the value.
+    binding: PinCacheBinding,
     pin: PinBytes,
     generation: u64,
-    retention: Pin1Retention,
 }
 
 /// A positive PIN1 taken out of the cache for one VERIFY on the card
 /// identified by its serial.
 ///
 /// Dropping it destroys the value; only [`Self::settle_verify`] can lead
-/// it back, and only a held value.
+/// it back.
 pub struct CheckedOutPin1 {
     entry: CachedPin1,
     /// Marks the checkout outstanding to [`PinSafetyCache::holds_pin1`].
@@ -103,7 +96,7 @@ pub struct CheckedOutPin1 {
 /// operation it authorizes.
 ///
 /// Dropping it destroys the value; only [`Self::settle_operation`] can
-/// return it, and only a held value.
+/// return it.
 pub struct AcceptedPin1 {
     entry: CachedPin1,
     /// Marks the checkout outstanding to [`PinSafetyCache::holds_pin1`].
@@ -162,8 +155,6 @@ impl CheckedOutPin1 {
     /// - The card reported the PIN blocked or answered with any other
     ///   status word, the card left the reader, or no command could be
     ///   built: it is destroyed.
-    ///
-    /// A bridge value is never returned to the cache.
     #[must_use]
     pub fn settle_verify<E: TransportErrorExt>(
         self,
@@ -182,7 +173,13 @@ impl CheckedOutPin1 {
                 return None;
             }
             Ok(VerifyOutcome::Locked | VerifyOutcome::Other(_))
-            | Err(AuthError::Command(_) | AuthError::RetryFloor(_) | AuthError::PinLength(_)) => {
+            | Err(
+                AuthError::Command(_)
+                | AuthError::RetryFloor(_)
+                | AuthError::PinLength(_)
+                | AuthError::Pin2ChangeRequired
+                | AuthError::UnsupportedSlot { .. },
+            ) => {
                 return None;
             }
             Err(AuthError::Transport(error)) => Some(ExchangeFailure::of(error.kind())),
@@ -203,7 +200,7 @@ impl AcceptedPin1 {
     /// A held value is returned to the cache unless the card left the
     /// reader during the operation. A card that refused the operation,
     /// or left it unanswered, did not refuse the PIN it had just
-    /// accepted. A bridge value is spent either way.
+    /// accepted.
     pub fn settle_operation<E: TransportErrorExt>(
         self,
         cache: &mut PinSafetyCache,
@@ -214,6 +211,7 @@ impl AcceptedPin1 {
             | Some(
                 SignError::Status(..)
                 | SignError::Command(_)
+                | SignError::UnsupportedKey { .. }
                 | SignError::UnexpectedSignatureLength { .. },
             ) => false,
             Some(SignError::Transport(error)) => {
@@ -245,12 +243,6 @@ impl core::fmt::Debug for AcceptedPin1 {
     }
 }
 
-/// Whether a bridge staged at `staged_at` is still open at `now`.
-fn bridge_open(staged_at: Instant, now: Instant) -> bool {
-    now.checked_duration_since(staged_at)
-        .is_some_and(|age| age < PIN1_LOGIN_BRIDGE)
-}
-
 /// Rejection error when caching a PIN that was previously rejected by the card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreviouslyRejectedPin;
@@ -273,7 +265,7 @@ pub struct PinSafetyCache {
     outstanding: Weak<()>,
     generation: u64,
     #[zeroize(skip)]
-    negative: refineid_pin_cache::PinSafetyCache,
+    negative: refineid_auth::PinSafetyCache,
 }
 
 impl PinSafetyCache {
@@ -286,15 +278,15 @@ impl PinSafetyCache {
             positive_pin1: None,
             outstanding: Weak::new(),
             generation: 0,
-            negative: refineid_pin_cache::PinSafetyCache::new()?,
+            negative: refineid_auth::PinSafetyCache::new()?,
         })
     }
 
-    /// Hold a PIN1 the card identified by `serial` has just accepted under
-    /// a pristine retry counter, while its reader's card insertion and
-    /// removal count read in the same card session stood at
-    /// `card_events`. It stays until an invalidation event, and a
-    /// checkout still out from before can no longer come back.
+    /// Hold a PIN1 the card identified by `serial` has just accepted
+    /// under `scheme`, while its reader's card insertion and removal
+    /// count read in the same card session stood at `card_events`. It
+    /// stays until an invalidation event, and a checkout still out from
+    /// before can no longer come back.
     ///
     /// # Errors
     /// Returns [`PreviouslyRejectedPin`] if this PIN was previously recorded as rejected.
@@ -302,48 +294,38 @@ impl PinSafetyCache {
         &mut self,
         serial: TokenSerial,
         card_events: u32,
+        scheme: PinReferenceScheme,
         pin: PinBytes,
     ) -> Result<(), PreviouslyRejectedPin> {
-        self.put_positive(serial, card_events, pin, Pin1Retention::Held)
+        self.store_pin1_bound(serial, card_events, PinCacheBinding::Scheme(scheme), pin)
     }
 
-    /// Stage a PIN1 the card identified by `serial` has just accepted under
-    /// a retry counter below pristine, with its reader's count at
-    /// `card_events` as for [`Self::store_pin1`], for the one checkout
-    /// that follows within [`PIN1_LOGIN_BRIDGE`].
+    /// Hold a PIN1 accepted under exact EF.AOD [`CardPinParameters`].
     ///
     /// # Errors
-    /// Returns [`PreviouslyRejectedPin`] if this PIN was previously recorded as rejected.
-    pub fn stage_pin1_once(
+    /// Returns [`PreviouslyRejectedPin`] if this PIN was previously
+    /// recorded as rejected.
+    pub fn store_pin1_with_parameters(
         &mut self,
         serial: TokenSerial,
         card_events: u32,
+        parameters: CardPinParameters,
         pin: PinBytes,
     ) -> Result<(), PreviouslyRejectedPin> {
-        self.stage_pin1_once_at(serial, card_events, pin, Instant::now())
-    }
-
-    fn stage_pin1_once_at(
-        &mut self,
-        serial: TokenSerial,
-        card_events: u32,
-        pin: PinBytes,
-        staged_at: Instant,
-    ) -> Result<(), PreviouslyRejectedPin> {
-        self.put_positive(
+        self.store_pin1_bound(
             serial,
             card_events,
+            PinCacheBinding::Parameters(parameters),
             pin,
-            Pin1Retention::Bridge { staged_at },
         )
     }
 
-    fn put_positive(
+    fn store_pin1_bound(
         &mut self,
         serial: TokenSerial,
         card_events: u32,
+        binding: PinCacheBinding,
         pin: PinBytes,
-        retention: Pin1Retention,
     ) -> Result<(), PreviouslyRejectedPin> {
         if self.is_rejected(&serial, &pin) {
             return Err(PreviouslyRejectedPin);
@@ -352,9 +334,9 @@ impl PinSafetyCache {
         self.positive_pin1 = Some(CachedPin1 {
             serial,
             card_events,
+            binding,
             pin,
             generation: self.generation,
-            retention,
         });
         Ok(())
     }
@@ -366,43 +348,68 @@ impl PinSafetyCache {
         self.outstanding = Weak::new();
     }
 
-    /// Check out the positive PIN1 for the card identified by `serial`,
+    /// Check out the held PIN1 for the card identified by `serial`,
     /// whose reader's card insertion and removal count now stands at
-    /// `card_events`, under `live`, the PIN1 retry state that card
-    /// reported; all three read in the same card session.
+    /// `card_events`, under `scheme` and `live`, the PIN1 retry state
+    /// that card reported; all read in the same card session.
     ///
     /// The value leaves the cache whatever the outcome. It is destroyed
     /// instead of handed out when it belongs to another card; when the
     /// count moved since the card accepted it, since a card then left
-    /// the reader; when `live` is neither pristine nor verified, since
-    /// the counter then went down after the card accepted it; or when it
-    /// is a bridge past [`PIN1_LOGIN_BRIDGE`]. A bridge is spent by this
-    /// checkout.
+    /// the reader; when the numbering changed; or when `live` is
+    /// neither pristine for `scheme` nor verified, since the counter
+    /// then went down after the card accepted it.
     #[must_use]
     pub fn checkout_pin1(
         &mut self,
         serial: &TokenSerial,
         card_events: u32,
+        scheme: PinReferenceScheme,
         live: PinStatus,
     ) -> Option<CheckedOutPin1> {
-        self.checkout_pin1_at(serial, card_events, live, Instant::now())
+        self.checkout_pin1_bound(
+            serial,
+            card_events,
+            PinCacheBinding::Scheme(scheme),
+            scheme,
+            live,
+        )
     }
 
-    fn checkout_pin1_at(
+    /// Check out the held PIN1 bound to exact EF.AOD
+    /// [`CardPinParameters`]. Any mismatch in scheme, `pwdReference`,
+    /// length range, `storedLength`, or `padChar` destroys the held
+    /// value.
+    #[must_use]
+    pub fn checkout_pin1_with_parameters(
         &mut self,
         serial: &TokenSerial,
         card_events: u32,
+        parameters: CardPinParameters,
         live: PinStatus,
-        now: Instant,
+    ) -> Option<CheckedOutPin1> {
+        self.checkout_pin1_bound(
+            serial,
+            card_events,
+            PinCacheBinding::Parameters(parameters),
+            parameters.scheme(),
+            live,
+        )
+    }
+
+    fn checkout_pin1_bound(
+        &mut self,
+        serial: &TokenSerial,
+        card_events: u32,
+        binding: PinCacheBinding,
+        scheme: PinReferenceScheme,
+        live: PinStatus,
     ) -> Option<CheckedOutPin1> {
         let entry = self.positive_pin1.take()?;
         let usable = &entry.serial == serial
             && entry.card_events == card_events
-            && pin1_status_permits_reusable_cache(live)
-            && match entry.retention {
-                Pin1Retention::Held => true,
-                Pin1Retention::Bridge { staged_at } => bridge_open(staged_at, now),
-            };
+            && entry.binding == binding
+            && pin1_status_permits_reusable_cache(live, scheme);
         if !usable {
             return None;
         }
@@ -417,10 +424,7 @@ impl PinSafetyCache {
     /// Put a held value back, unless the cache was cleared or given a
     /// newer value while it was out.
     fn restore(&mut self, entry: CachedPin1) {
-        if entry.retention != Pin1Retention::Held
-            || self.generation != entry.generation
-            || self.positive_pin1.is_some()
-        {
+        if self.generation != entry.generation || self.positive_pin1.is_some() {
             return;
         }
         self.positive_pin1 = Some(entry);
@@ -433,28 +437,11 @@ impl PinSafetyCache {
         self.positive_pin1 = None;
     }
 
-    /// Whether this cache holds a PIN1 for the slot's login: a held value,
-    /// a bridge still open, or a value out on a checkout that can still
-    /// come back. A bridge past its time is destroyed here.
-    pub fn holds_pin1(&mut self) -> bool {
-        self.holds_pin1_at(Instant::now())
-    }
-
-    fn holds_pin1_at(&mut self, now: Instant) -> bool {
-        if self.outstanding.strong_count() > 0 {
-            return true;
-        }
-        let Some(entry) = &self.positive_pin1 else {
-            return false;
-        };
-        let present = match entry.retention {
-            Pin1Retention::Held => true,
-            Pin1Retention::Bridge { staged_at } => bridge_open(staged_at, now),
-        };
-        if !present {
-            self.clear_positive();
-        }
-        present
+    /// Whether this cache holds a PIN1 for the slot's login: a held value
+    /// in the cache or one out on a checkout that can still come back.
+    #[must_use]
+    pub fn holds_pin1(&self) -> bool {
+        self.outstanding.strong_count() > 0 || self.positive_pin1.is_some()
     }
 
     /// Whether `pin` was previously rejected by the card identified by `serial`.
@@ -462,21 +449,21 @@ impl PinSafetyCache {
     pub fn is_rejected(&self, serial: &TokenSerial, pin: &PinBytes) -> bool {
         let secret = UnvalidatedSecret::from_owned_bytes(pin.as_bytes().to_vec());
         if let Ok(pin1) = Pin1::reconstruct(secret) {
-            self.negative.is_rejected(serial, &pin1)
+            self.negative.is_rejected_pin1(serial, &pin1)
         } else {
             false
         }
     }
 
     /// Record a PIN1 value the card identified by `serial` rejected, and
-    /// destroy the slot's positive PIN1, held, staged or out on a
+    /// destroy the slot's held PIN1, whether in the cache or out on a
     /// checkout: the rejection either lowered that card's retry counter
     /// or shows another card in the reader.
     pub fn record_rejected(&mut self, serial: &TokenSerial, pin: &PinBytes) {
         self.clear_positive();
         let secret = UnvalidatedSecret::from_owned_bytes(pin.as_bytes().to_vec());
         if let Ok(pin1) = Pin1::reconstruct(secret) {
-            self.negative.record_rejected(serial, &pin1);
+            self.negative.record_rejected_pin1(serial, &pin1);
         }
     }
 }
@@ -492,18 +479,15 @@ impl core::fmt::Debug for PinSafetyCache {
 
 #[cfg(test)]
 mod tests {
-    use core::time::Duration;
-    use std::time::Instant;
-
     use refineid_apdu::{
         CredentialBodyError, PinRetries, StatusWord, TransportErrorExt, TransportErrorKind,
         TransportOutcome,
     };
-    use refineid_auth::{AuthError, PinStatus, VerifyOutcome};
+    use refineid_auth::{AuthError, PinReferenceScheme, PinStatus, VerifyOutcome};
     use refineid_pkcs15::TokenSerial;
     use refineid_sign::SignError;
 
-    use super::{AcceptedPin1, PIN1_LOGIN_BRIDGE, PinSafetyCache, PreviouslyRejectedPin};
+    use super::{AcceptedPin1, PinSafetyCache, PreviouslyRejectedPin};
     use crate::pin::PinBytes;
 
     /// Retry count of a pristine FINEID PIN.
@@ -511,8 +495,6 @@ mod tests {
     /// Retry count after one refused presentation.
     const RETRIES_ONE_SPENT: u8 = 4;
     const DECIMAL_DIGIT_RADIX: u8 = 10;
-    /// A week without use; a held value has no idle window and outlives it.
-    const LONG_IDLE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
     /// Uses of one held value in a row.
     const REPEATED_USES: usize = 3;
     /// The signing stage a scripted card refuses.
@@ -578,19 +560,11 @@ mod tests {
     fn holding(pin: PinBytes) -> PinSafetyCache {
         let mut cache = cache();
         cache
-            .store_pin1(serial(CARD_A_SERIAL), READER_EVENTS, pin)
-            .expect("a fresh PIN1 is not a rejected one");
-        cache
-    }
-
-    fn staging(staged_at: Instant) -> PinSafetyCache {
-        let mut cache = cache();
-        cache
-            .stage_pin1_once_at(
+            .store_pin1(
                 serial(CARD_A_SERIAL),
                 READER_EVENTS,
-                random_pin(),
-                staged_at,
+                PinReferenceScheme::Citizen,
+                pin,
             )
             .expect("a fresh PIN1 is not a rejected one");
         cache
@@ -630,7 +604,12 @@ mod tests {
     /// Check the held value out and have the card accept it.
     fn accepted_held(cache: &mut PinSafetyCache) -> AcceptedPin1 {
         let checkout = cache
-            .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, pristine())
+            .checkout_pin1(
+                &serial(CARD_A_SERIAL),
+                READER_EVENTS,
+                PinReferenceScheme::Citizen,
+                pristine(),
+            )
             .expect("the held value is checked out");
         checkout
             .settle_verify(cache, &accepted())
@@ -639,26 +618,6 @@ mod tests {
 
     fn completed(accepted: AcceptedPin1, cache: &mut PinSafetyCache) {
         accepted.settle_operation::<ScriptedFault>(cache, None);
-    }
-
-    #[test]
-    fn a_held_pin1_has_no_idle_window() {
-        let mut cache = holding(random_pin());
-        let much_later = Instant::now() + LONG_IDLE;
-        assert!(cache.holds_pin1_at(much_later));
-        let checkout = cache
-            .checkout_pin1_at(
-                &serial(CARD_A_SERIAL),
-                READER_EVENTS,
-                pristine(),
-                much_later,
-            )
-            .expect("a held value has no idle window");
-        let accepted = checkout
-            .settle_verify(&mut cache, &accepted())
-            .expect("an accepted VERIFY leads to the operation");
-        completed(accepted, &mut cache);
-        assert!(cache.holds_pin1_at(much_later + LONG_IDLE));
     }
 
     #[test]
@@ -674,8 +633,12 @@ mod tests {
     #[test]
     fn a_verified_card_keeps_the_held_pin1() {
         let mut cache = holding(random_pin());
-        let checkout =
-            cache.checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, PinStatus::Verified);
+        let checkout = cache.checkout_pin1(
+            &serial(CARD_A_SERIAL),
+            READER_EVENTS,
+            PinReferenceScheme::Citizen,
+            PinStatus::Verified,
+        );
         assert!(
             checkout.is_some(),
             "a verified PIN1 is a counter at its limit"
@@ -683,17 +646,87 @@ mod tests {
     }
 
     #[test]
+    fn an_estonian_pristine_counter_keeps_the_held_pin1() {
+        let mut cache = cache();
+        cache
+            .store_pin1(
+                serial(CARD_A_SERIAL),
+                READER_EVENTS,
+                PinReferenceScheme::Estonian,
+                random_pin(),
+            )
+            .expect("a fresh PIN1 is not a rejected one");
+        assert!(
+            cache
+                .checkout_pin1(
+                    &serial(CARD_A_SERIAL),
+                    READER_EVENTS,
+                    PinReferenceScheme::Estonian,
+                    remaining(PinReferenceScheme::Estonian.pin_retry_limit()),
+                )
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_different_scheme_destroys_the_held_pin1() {
+        let mut citizen_cache = holding(random_pin());
+        assert!(
+            citizen_cache
+                .checkout_pin1(
+                    &serial(CARD_A_SERIAL),
+                    READER_EVENTS,
+                    PinReferenceScheme::Estonian,
+                    remaining(PinReferenceScheme::Estonian.pin_retry_limit()),
+                )
+                .is_none()
+        );
+        assert!(!citizen_cache.holds_pin1());
+
+        let mut estonian_cache = cache();
+        estonian_cache
+            .store_pin1(
+                serial(CARD_A_SERIAL),
+                READER_EVENTS,
+                PinReferenceScheme::Estonian,
+                random_pin(),
+            )
+            .expect("a fresh PIN1 is not a rejected one");
+        assert!(
+            estonian_cache
+                .checkout_pin1(
+                    &serial(CARD_A_SERIAL),
+                    READER_EVENTS,
+                    PinReferenceScheme::Citizen,
+                    pristine(),
+                )
+                .is_none()
+        );
+        assert!(!estonian_cache.holds_pin1());
+    }
+
+    #[test]
     fn another_card_destroys_the_held_pin1() {
         let mut cache = holding(random_pin());
         assert!(
             cache
-                .checkout_pin1(&serial(CARD_B_SERIAL), READER_EVENTS, pristine())
+                .checkout_pin1(
+                    &serial(CARD_B_SERIAL),
+                    READER_EVENTS,
+                    PinReferenceScheme::Citizen,
+                    pristine(),
+                )
                 .is_none()
         );
         assert!(!cache.holds_pin1());
         assert!(
             cache
-                .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, pristine())
+                .checkout_pin1(
+                    &serial(CARD_A_SERIAL),
+                    READER_EVENTS,
+                    PinReferenceScheme::Citizen,
+                    pristine(),
+                )
                 .is_none()
         );
     }
@@ -712,14 +745,20 @@ mod tests {
                 .checkout_pin1(
                     &serial(CARD_A_SERIAL),
                     READER_EVENTS_AFTER_RETURN,
-                    pristine()
+                    PinReferenceScheme::Citizen,
+                    pristine(),
                 )
                 .is_none()
         );
         assert!(!cache.holds_pin1());
         assert!(
             cache
-                .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, pristine())
+                .checkout_pin1(
+                    &serial(CARD_A_SERIAL),
+                    READER_EVENTS,
+                    PinReferenceScheme::Citizen,
+                    pristine(),
+                )
                 .is_none(),
             "the moved count destroyed the value for its old stay too"
         );
@@ -730,7 +769,12 @@ mod tests {
         let mut cache = holding(random_pin());
         for _ in 0..REPEATED_USES {
             let checkout = cache
-                .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, pristine())
+                .checkout_pin1(
+                    &serial(CARD_A_SERIAL),
+                    READER_EVENTS,
+                    PinReferenceScheme::Citizen,
+                    pristine(),
+                )
                 .expect("an unmoved count keeps the value checked out");
             let accepted = checkout
                 .settle_verify(&mut cache, &accepted())
@@ -744,7 +788,12 @@ mod tests {
     fn a_card_that_left_after_an_unanswered_verify_takes_the_held_pin1() {
         let mut cache = holding(random_pin());
         let checkout = cache
-            .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, pristine())
+            .checkout_pin1(
+                &serial(CARD_A_SERIAL),
+                READER_EVENTS,
+                PinReferenceScheme::Citizen,
+                pristine(),
+            )
             .expect("the held value is checked out");
         let unanswered: VerifyAnswer =
             Err(AuthError::Transport(fault(TransportErrorKind::Backend)));
@@ -754,7 +803,8 @@ mod tests {
                 .checkout_pin1(
                     &serial(CARD_A_SERIAL),
                     READER_EVENTS_AFTER_RETURN,
-                    pristine()
+                    PinReferenceScheme::Citizen,
+                    pristine(),
                 )
                 .is_none()
         );
@@ -769,7 +819,8 @@ mod tests {
                 .checkout_pin1(
                     &serial(CARD_A_SERIAL),
                     READER_EVENTS,
-                    remaining(RETRIES_ONE_SPENT)
+                    PinReferenceScheme::Citizen,
+                    remaining(RETRIES_ONE_SPENT),
                 )
                 .is_none()
         );
@@ -786,7 +837,12 @@ mod tests {
             let mut cache = holding(random_pin());
             assert!(
                 cache
-                    .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, live)
+                    .checkout_pin1(
+                        &serial(CARD_A_SERIAL),
+                        READER_EVENTS,
+                        PinReferenceScheme::Citizen,
+                        live,
+                    )
                     .is_none()
             );
             assert!(!cache.holds_pin1());
@@ -798,7 +854,12 @@ mod tests {
         for answer in unanswered_verifies() {
             let mut cache = holding(random_pin());
             let checkout = cache
-                .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, pristine())
+                .checkout_pin1(
+                    &serial(CARD_A_SERIAL),
+                    READER_EVENTS,
+                    PinReferenceScheme::Citizen,
+                    pristine(),
+                )
                 .expect("the held value is checked out");
             assert!(checkout.settle_verify(&mut cache, &answer).is_none());
             assert!(cache.holds_pin1());
@@ -810,7 +871,12 @@ mod tests {
         for answer in card_left_verifies() {
             let mut cache = holding(random_pin());
             let checkout = cache
-                .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, pristine())
+                .checkout_pin1(
+                    &serial(CARD_A_SERIAL),
+                    READER_EVENTS,
+                    PinReferenceScheme::Citizen,
+                    pristine(),
+                )
                 .expect("the held value is checked out");
             assert!(checkout.settle_verify(&mut cache, &answer).is_none());
             assert!(!cache.holds_pin1());
@@ -821,7 +887,12 @@ mod tests {
     fn a_refusal_counted_after_an_unanswered_verify_destroys_the_held_pin1() {
         let mut cache = holding(random_pin());
         let checkout = cache
-            .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, pristine())
+            .checkout_pin1(
+                &serial(CARD_A_SERIAL),
+                READER_EVENTS,
+                PinReferenceScheme::Citizen,
+                pristine(),
+            )
             .expect("the held value is checked out");
         let unanswered: VerifyAnswer =
             Err(AuthError::Transport(fault(TransportErrorKind::Backend)));
@@ -831,7 +902,8 @@ mod tests {
                 .checkout_pin1(
                     &serial(CARD_A_SERIAL),
                     READER_EVENTS,
-                    remaining(RETRIES_ONE_SPENT)
+                    PinReferenceScheme::Citizen,
+                    remaining(RETRIES_ONE_SPENT),
                 )
                 .is_none()
         );
@@ -842,14 +914,24 @@ mod tests {
     fn an_uncounted_unanswered_verify_keeps_serving() {
         let mut cache = holding(random_pin());
         let checkout = cache
-            .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, pristine())
+            .checkout_pin1(
+                &serial(CARD_A_SERIAL),
+                READER_EVENTS,
+                PinReferenceScheme::Citizen,
+                pristine(),
+            )
             .expect("the held value is checked out");
         let unanswered: VerifyAnswer =
             Err(AuthError::Transport(fault(TransportErrorKind::Backend)));
         assert!(checkout.settle_verify(&mut cache, &unanswered).is_none());
         assert!(
             cache
-                .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, pristine())
+                .checkout_pin1(
+                    &serial(CARD_A_SERIAL),
+                    READER_EVENTS,
+                    PinReferenceScheme::Citizen,
+                    pristine(),
+                )
                 .is_some()
         );
     }
@@ -860,7 +942,12 @@ mod tests {
         let mut cache = holding(pin_from(&digits));
         let pin = pin_from(&digits);
         let checkout = cache
-            .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, pristine())
+            .checkout_pin1(
+                &serial(CARD_A_SERIAL),
+                READER_EVENTS,
+                PinReferenceScheme::Citizen,
+                pristine(),
+            )
             .expect("the held value is checked out");
         let wrong: VerifyAnswer = Ok(VerifyOutcome::WrongPin {
             retries_left: PinRetries::from_nibble(RETRIES_ONE_SPENT)
@@ -870,7 +957,12 @@ mod tests {
         assert!(!cache.holds_pin1());
         assert!(cache.is_rejected(&serial(CARD_A_SERIAL), &pin));
         assert_eq!(
-            cache.store_pin1(serial(CARD_A_SERIAL), READER_EVENTS, pin),
+            cache.store_pin1(
+                serial(CARD_A_SERIAL),
+                READER_EVENTS,
+                PinReferenceScheme::Citizen,
+                pin,
+            ),
             Err(PreviouslyRejectedPin)
         );
     }
@@ -885,7 +977,12 @@ mod tests {
         for answer in answers {
             let mut cache = holding(random_pin());
             let checkout = cache
-                .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, pristine())
+                .checkout_pin1(
+                    &serial(CARD_A_SERIAL),
+                    READER_EVENTS,
+                    PinReferenceScheme::Citizen,
+                    pristine(),
+                )
                 .expect("the held value is checked out");
             assert!(checkout.settle_verify(&mut cache, &answer).is_none());
             assert!(!cache.holds_pin1());
@@ -927,13 +1024,23 @@ mod tests {
     #[test]
     fn dropping_a_checkout_destroys_the_value() {
         let mut cache = holding(random_pin());
-        let checkout = cache.checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, pristine());
+        let checkout = cache.checkout_pin1(
+            &serial(CARD_A_SERIAL),
+            READER_EVENTS,
+            PinReferenceScheme::Citizen,
+            pristine(),
+        );
         assert!(checkout.is_some());
         drop(checkout);
         assert!(!cache.holds_pin1());
         assert!(
             cache
-                .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, pristine())
+                .checkout_pin1(
+                    &serial(CARD_A_SERIAL),
+                    READER_EVENTS,
+                    PinReferenceScheme::Citizen,
+                    pristine(),
+                )
                 .is_none()
         );
     }
@@ -978,11 +1085,21 @@ mod tests {
         let mut cache = holding(random_pin());
         let stale = accepted_held(&mut cache);
         cache
-            .store_pin1(serial(CARD_A_SERIAL), READER_EVENTS, pin_from(&newer))
+            .store_pin1(
+                serial(CARD_A_SERIAL),
+                READER_EVENTS,
+                PinReferenceScheme::Citizen,
+                pin_from(&newer),
+            )
             .expect("a fresh PIN1 is not a rejected one");
         completed(stale, &mut cache);
         let checkout = cache
-            .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, pristine())
+            .checkout_pin1(
+                &serial(CARD_A_SERIAL),
+                READER_EVENTS,
+                PinReferenceScheme::Citizen,
+                pristine(),
+            )
             .expect("the newer value is held");
         assert_eq!(checkout.pin().as_bytes(), newer.as_slice());
     }
@@ -991,7 +1108,12 @@ mod tests {
     fn a_checkout_counts_as_the_login_until_it_settles() {
         let mut cache = holding(random_pin());
         let checkout = cache
-            .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, pristine())
+            .checkout_pin1(
+                &serial(CARD_A_SERIAL),
+                READER_EVENTS,
+                PinReferenceScheme::Citizen,
+                pristine(),
+            )
             .expect("the held value is checked out");
         assert!(cache.holds_pin1());
         let accepted = checkout
@@ -1003,99 +1125,98 @@ mod tests {
     }
 
     #[test]
-    fn the_login_bridge_serves_one_operation() {
-        let mut cache = staging(Instant::now());
-        let checkout = cache
-            .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, pristine())
-            .expect("the bridge serves the operation after the login");
-        let accepted = checkout
-            .settle_verify(&mut cache, &accepted())
-            .expect("an accepted VERIFY leads to the operation");
-        completed(accepted, &mut cache);
-        assert!(!cache.holds_pin1());
-    }
+    fn parameter_mismatch_destroys_directory_held_pin1() {
+        let aod_with = |reference: u8, stored: u8, pad: u8| {
+            let tlv = |tag: u8, body: &[u8]| {
+                let mut out = Vec::with_capacity(body.len() + 2);
+                out.push(tag);
+                out.push(u8::try_from(body.len()).expect("short DER len"));
+                out.extend_from_slice(body);
+                out
+            };
+            let der_u8_int = |tag: u8, val: u8| {
+                if val >= 0x80 {
+                    tlv(tag, &[0x00, val])
+                } else {
+                    tlv(tag, &[val])
+                }
+            };
+            let mut attrs = Vec::new();
+            // pwdFlags BIT STRING: needs-padding (bit 5 = 0x04 in octet 0, 2 unused bits)
+            attrs.extend_from_slice(&tlv(0x03, &[0x02, 0x04]));
+            // pwdType ENUMERATED ascii-numeric (1)
+            attrs.extend_from_slice(&tlv(0x0A, &[0x01]));
+            // minLength=4, storedLength, maxLength=storedLength
+            attrs.extend_from_slice(&der_u8_int(0x02, 4));
+            attrs.extend_from_slice(&der_u8_int(0x02, stored));
+            attrs.extend_from_slice(&der_u8_int(0x02, stored));
+            // [0] IMPLICIT INTEGER pwdReference
+            attrs.extend_from_slice(&der_u8_int(0x80, reference));
+            // OCTET STRING padChar
+            attrs.extend_from_slice(&tlv(0x04, &[pad]));
+            let mut body = Vec::new();
+            body.extend_from_slice(&tlv(0x30, &tlv(0x0C, b"PIN1")));
+            body.extend_from_slice(&tlv(0x30, &tlv(0x04, &[0x01])));
+            body.extend_from_slice(&tlv(0xA1, &tlv(0x30, &attrs)));
+            let raw = tlv(0x30, &body);
+            let parsed = refineid_pkcs15::AuthenticationObjects::parse(&raw)
+                .expect("synthetic EF.AOD parses");
+            let obj = parsed
+                .unique_by_reference(reference)
+                .expect("synthetic PIN1 object present");
+            refineid_auth::CardPinParameters::from_aod(PinReferenceScheme::Estonian, obj)
+                .expect("synthetic parameters valid")
+        };
 
-    #[test]
-    fn the_login_bridge_is_spent_by_an_unanswered_verify() {
-        let mut cache = staging(Instant::now());
-        let checkout = cache
-            .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, pristine())
-            .expect("the bridge serves the operation after the login");
-        let unanswered: VerifyAnswer =
-            Err(AuthError::Transport(fault(TransportErrorKind::Backend)));
-        assert!(checkout.settle_verify(&mut cache, &unanswered).is_none());
-        assert!(!cache.holds_pin1());
-    }
+        let original = aod_with(0x84, 8, 0xFF);
+        let different_ref = aod_with(0x81, 8, 0xFF);
+        let different_stored = aod_with(0x84, 12, 0xFF);
+        let different_pad = aod_with(0x84, 8, 0x00);
+        let estonian_pristine = remaining(PinReferenceScheme::Estonian.pin_retry_limit());
 
-    #[test]
-    fn the_login_bridge_needs_an_intact_counter() {
-        for live in [remaining(RETRIES_ONE_SPENT), PinStatus::Locked] {
-            let mut cache = staging(Instant::now());
+        for mismatched in [different_ref, different_stored, different_pad] {
+            let mut cache = cache();
+            cache
+                .store_pin1_with_parameters(
+                    serial(CARD_A_SERIAL),
+                    READER_EVENTS,
+                    original,
+                    random_pin(),
+                )
+                .expect("fresh PIN1 stores under exact parameters");
             assert!(
                 cache
-                    .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, live)
-                    .is_none()
+                    .checkout_pin1_with_parameters(
+                        &serial(CARD_A_SERIAL),
+                        READER_EVENTS,
+                        mismatched,
+                        estonian_pristine,
+                    )
+                    .is_none(),
+                "mismatched EF.AOD parameters must destroy held PIN1"
             );
             assert!(!cache.holds_pin1());
         }
-        let mut cache = staging(Instant::now());
-        assert!(
-            cache
-                .checkout_pin1(&serial(CARD_A_SERIAL), READER_EVENTS, PinStatus::Verified)
-                .is_some()
-        );
-    }
 
-    #[test]
-    fn the_login_bridge_is_bound_to_the_card_stay() {
-        let mut cache = staging(Instant::now());
+        let mut cache = cache();
+        cache
+            .store_pin1_with_parameters(
+                serial(CARD_A_SERIAL),
+                READER_EVENTS,
+                original,
+                random_pin(),
+            )
+            .expect("fresh PIN1 stores under exact parameters");
         assert!(
             cache
-                .checkout_pin1(
-                    &serial(CARD_A_SERIAL),
-                    READER_EVENTS_AFTER_RETURN,
-                    pristine()
-                )
-                .is_none()
-        );
-        assert!(!cache.holds_pin1());
-    }
-
-    #[test]
-    fn a_checkout_past_the_login_bridge_destroys_it() {
-        let staged_at = Instant::now();
-        let mut cache = staging(staged_at);
-        assert!(
-            cache
-                .checkout_pin1_at(
+                .checkout_pin1_with_parameters(
                     &serial(CARD_A_SERIAL),
                     READER_EVENTS,
-                    pristine(),
-                    staged_at + PIN1_LOGIN_BRIDGE
+                    original,
+                    estonian_pristine,
                 )
-                .is_none()
+                .is_some(),
+            "identical EF.AOD parameters check out held PIN1"
         );
-        assert!(
-            cache
-                .checkout_pin1_at(&serial(CARD_A_SERIAL), READER_EVENTS, pristine(), staged_at)
-                .is_none(),
-            "the expired checkout removed the bridge"
-        );
-    }
-
-    #[test]
-    fn the_login_bridge_leaves_the_login_when_its_time_runs_out() {
-        let staged_at = Instant::now();
-        let mut cache = staging(staged_at);
-        assert!(cache.holds_pin1_at(staged_at));
-        assert!(!cache.holds_pin1_at(staged_at + PIN1_LOGIN_BRIDGE));
-        assert!(!cache.holds_pin1_at(staged_at));
-    }
-
-    #[test]
-    fn a_rejected_pin_destroys_a_staged_bridge() {
-        let mut cache = staging(Instant::now());
-        cache.record_rejected(&serial(CARD_A_SERIAL), &random_pin());
-        assert!(!cache.holds_pin1());
     }
 }

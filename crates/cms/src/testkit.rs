@@ -27,6 +27,7 @@ use crate::oid::{Oid, known};
 use crate::rsa::signing::RsaSigningKey;
 use crate::signed_data::HashAlgorithm;
 use crate::x509::{Certificate, DateTime};
+use base64ct::{Base64, Encoding as _};
 use refineid_ber::{BerTlv, Sequence};
 
 /// Universal BOOLEAN.
@@ -57,6 +58,10 @@ pub const SEQUENCE: u8 = 0x30;
 pub const SET: u8 = 0x31;
 /// Context-specific primitive `[0]`.
 pub const CONTEXT_0_PRIMITIVE: u8 = 0x80;
+/// Context-specific primitive `[1]`: TBS `issuerUniqueID`.
+pub const CONTEXT_1_PRIMITIVE: u8 = 0x81;
+/// Context-specific primitive `[2]`: TBS `subjectUniqueID`.
+pub const CONTEXT_2_PRIMITIVE: u8 = 0x82;
 /// Context-specific constructed `[0]`.
 pub const CONTEXT_0: u8 = 0xA0;
 /// Context-specific constructed `[1]`.
@@ -134,14 +139,6 @@ const RFC9500_TEST_RSA_2048: &str = concat!(
     "7d56RZOE", "+ERK2uz/", "7JX9VSsM", "/LbH9pJi", "bd4e8mik", "DS9ntciq", "OH/3",
 );
 
-/// The base64 alphabet (RFC 4648 sec.4).
-const BASE64_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-/// Bits one base64 character carries.
-const BASE64_BITS: u32 = 6;
-/// The base64 padding character.
-const BASE64_PAD: u8 = b'=';
-/// Bits in one octet.
-const OCTET_BITS: u32 = 8;
 /// Position of `n` in `RSAPrivateKey` (RFC 8017 appendix A.1.2),
 /// after `version`.
 const RSA_PRIVATE_KEY_MODULUS: usize = 1;
@@ -242,7 +239,7 @@ impl TestKey {
     /// Never: the constant is the RFC's key.
     #[must_use]
     pub fn rsa_2048() -> Self {
-        let der = base64_decode(RFC9500_TEST_RSA_2048);
+        let der = Base64::decode_vec(RFC9500_TEST_RSA_2048).expect("fixture text is base64");
         let key = BerTlv::<Sequence>::parse(&der).expect("RSAPrivateKey is a SEQUENCE");
         let integers: Vec<&[u8]> = key
             .iter_children()
@@ -359,6 +356,29 @@ impl TestKey {
         }
     }
 
+    /// An ISO/IEC 9796-2 DS1 signature over `challenge_m2` under `hash`
+    /// with deterministic `M1` padding; `None` for an ECDSA key.
+    #[must_use]
+    pub fn sign_iso9796_2_ds1(
+        &self,
+        hash: refineid_digest::HashAlg,
+        challenge_m2: &[u8],
+    ) -> Option<Vec<u8>> {
+        match &self.material {
+            KeyMaterial::Ecdsa { .. } => None,
+            KeyMaterial::Rsa(key) => key.sign_iso9796_2_ds1(hash, challenge_m2),
+        }
+    }
+
+    /// Access the underlying RSA signing key for negative unit tests in `rsa`.
+    #[cfg(test)]
+    pub(crate) const fn rsa_signing_key(&self) -> Option<&RsaSigningKey> {
+        match &self.material {
+            KeyMaterial::Ecdsa { .. } => None,
+            KeyMaterial::Rsa(key) => Some(key),
+        }
+    }
+
     /// The signature algorithm OID of [`Self::sign`].
     #[must_use]
     pub const fn signature_oid(&self) -> Oid<'static> {
@@ -384,31 +404,6 @@ impl TestKey {
 /// Salt length of the RSA-PSS profile [`TestKey::sign_pss_sha256`]
 /// signs: the SHA-256 output length.
 pub const PSS_SALT_LEN: usize = refineid_digest::SHA256_LEN;
-
-/// `text` decoded from base64 (RFC 4648 sec.4) without padding
-/// checks: fixture text only.
-fn base64_decode(text: &str) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut accumulator: u32 = 0;
-    let mut bits: u32 = 0;
-    for character in text
-        .bytes()
-        .take_while(|character| *character != BASE64_PAD)
-    {
-        let value = BASE64_ALPHABET
-            .iter()
-            .position(|symbol| *symbol == character)
-            .and_then(|position| u32::try_from(position).ok())
-            .expect("fixture text is base64");
-        accumulator = (accumulator << BASE64_BITS) | value;
-        bits += BASE64_BITS;
-        if bits >= OCTET_BITS {
-            bits -= OCTET_BITS;
-            out.extend(u8::try_from((accumulator >> bits) & u32::from(u8::MAX)));
-        }
-    }
-    out
-}
 
 /// An INTEGER's content octets without the sign pad.
 fn magnitude(value: &[u8]) -> &[u8] {
@@ -540,18 +535,50 @@ pub fn ca_extensions() -> Vec<Vec<u8>> {
 /// A critical Extended Key Usage holding `purpose` alone.
 #[must_use]
 pub fn extended_key_usage(purpose: Oid<'_>) -> Vec<u8> {
+    extended_key_usage_with_criticality(&[purpose], true)
+}
+
+/// An Extended Key Usage holding `purposes` with explicit criticality.
+#[must_use]
+pub fn extended_key_usage_with_criticality(purposes: &[Oid<'_>], critical: bool) -> Vec<u8> {
+    let mut sequence_body = Vec::new();
+    for purpose in purposes {
+        sequence_body.extend_from_slice(&tlv(OBJECT_IDENTIFIER, purpose.as_bytes()));
+    }
     extension(
         known::EXT_KEY_USAGE,
-        true,
-        &tlv(SEQUENCE, tlv(OBJECT_IDENTIFIER, purpose.as_bytes())),
+        critical,
+        &tlv(SEQUENCE, sequence_body),
     )
 }
 
-/// The extensions of a TSA: critical EKU `id-kp-timeStamping` alone
-/// (RFC 3161 sec.2.3).
+/// A non-critical Extended Key Usage holding `purpose` alone.
+#[must_use]
+pub fn non_critical_extended_key_usage(purpose: Oid<'_>) -> Vec<u8> {
+    extended_key_usage_with_criticality(&[purpose], false)
+}
+
+/// The `id-pkix-ocsp-nocheck` extension (RFC 6960 sec.4.2.2.2.1).
+#[must_use]
+pub fn ocsp_no_check_extension() -> Vec<u8> {
+    extension(known::OCSP_NO_CHECK, false, &tlv(NULL, []))
+}
+
+/// The extensions of a TSA without `id-pkix-ocsp-nocheck`.
+#[must_use]
+pub fn timestamping_extensions_without_no_check() -> Vec<Vec<u8>> {
+    vec![extended_key_usage(known::KP_TIME_STAMPING)]
+}
+
+/// The extensions of a TSA: critical EKU `id-kp-timeStamping` and
+/// `id-pkix-ocsp-nocheck` (RFC 3161 sec.2.3; RFC 6960; ETSI EN 319 422
+/// clause 4.3.4).
 #[must_use]
 pub fn timestamping_extensions() -> Vec<Vec<u8>> {
-    vec![extended_key_usage(known::KP_TIME_STAMPING)]
+    vec![
+        extended_key_usage(known::KP_TIME_STAMPING),
+        ocsp_no_check_extension(),
+    ]
 }
 
 /// What one certificate says about itself.

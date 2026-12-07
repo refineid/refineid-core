@@ -45,9 +45,8 @@ unlocks one qualified signature without a separate `VERIFY`).
 
 ## PIN1: held in memory while card is present
 
-Explicit product convenience exception to FINEID S4-1 v4.2 §§4.1, 8.1.7
-(disclosed as a profile deviation in release docs; never applies to PIN2
-or qualified signing):
+Authentication PIN1 is held in memory while the card stays present
+(never applies to PIN2 or qualified signing):
 
 - Held in process memory only, from first card-confirmed `VERIFY`
   success until an invalidation event (no idle timer, never persisted;

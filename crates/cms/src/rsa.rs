@@ -1463,6 +1463,7 @@ mod tests {
         const ENCODED_BITS: usize = 1023;
         const WRONG_SALT_BYTES: usize = 31;
         /// Arbitrary salt fill byte for the wrong-width encoding.
+        // codeql[rust/hard-coded-cryptographic-value]: Deterministic unit-test wrong-width RSA-PSS salt fixture.
         const WRONG_SALT_FILL_BYTE: u8 = 7;
         let message = b"trusted-list signed info";
         let digest = Sha256::digest(message);

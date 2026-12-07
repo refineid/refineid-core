@@ -21,11 +21,9 @@ class NonCommentAstNode extends AstNode {
   }
 }
 
-/** A single-line Rust comment, exposing its inner text (without `//`) to `AlertSuppression`. */
+/** A single-line Rust comment for `AlertSuppression`. */
 class SingleLineComment extends Comment {
-  SingleLineComment() { not super.getText().matches("%\n%") }
-
-  override string getText() { result = this.getCommentText() }
+  SingleLineComment() { not this.getText().matches("%\n%") }
 
   predicate hasLocationInfo(
     string filepath, int startline, int startcolumn, int endline, int endcolumn

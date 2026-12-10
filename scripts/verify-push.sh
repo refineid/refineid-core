@@ -64,7 +64,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc -p refineid-rapp --features bindings --no-d
 RUSTDOCFLAGS="-D warnings" cargo doc -p refineid-pkcs11 --features pin-change --no-deps
 RUSTDOCFLAGS="-D warnings" cargo doc -p refineid-doc-sign --no-default-features --no-deps
 if command -v cargo-audit > /dev/null 2>&1; then
-    cargo audit
+    cargo audit -D warnings
 fi
 cargo vet --locked
 git diff --exit-code --quiet || {

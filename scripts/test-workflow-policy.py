@@ -58,7 +58,7 @@ class WorkflowPolicyTests(unittest.TestCase):
             "cargo test --workspace --all-targets --locked",
             "cargo clippy --workspace --all-targets --locked -- -D warnings",
             "cargo doc --workspace --no-deps --locked",
-            "cargo audit",
+            "cargo audit -D warnings",
         ):
             with self.subTest(command=command):
                 self.assertIn(command, self.workflow)

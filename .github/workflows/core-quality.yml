@@ -99,8 +99,8 @@ jobs:
         with:
           tool: cargo-audit
 
-      - name: Audit dependencies for vulnerabilities
-        run: cargo audit
+      - name: Audit dependencies for vulnerabilities and warnings
+        run: cargo audit -D warnings
 
       - name: Verify clean working tree
         run: git diff --exit-code
